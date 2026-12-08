@@ -11,6 +11,10 @@ Offline voice and text chat for Android running **Qwen4-35B-A3B (NVFP4)** on dev
 | **C ABI & JNI Bridge** | `../TensorFold/zig/qwen4_android_lib.zig`, `tools/android/tfqwen4.h`, `tfqwen4_jni.c` | Cross-compiled `arm64-v8a/libtfqwen4_jni.so` (16 KB page-size aligned) |
 | **Android App (Kotlin + Compose)** | `app/src/main/java/com/thinkoff/tensorfold/` | Chat UI, live telemetry bar, cache tier & CPU thread picker, Greedy Reference Check, offline `SpeechRecognizer` + `TextToSpeech` hands-free voice loop, pinned Hugging Face resumable HTTP Range downloader (`qwen4.manifest.json`) |
 
+## Quick Install (Prebuilt APK)
+
+Download `tensorfold-android-v0.1.0-preview-arm64-v8a-debug.apk` from the [Releases](https://github.com/makssiful/tensorfold-android/releases) page (includes the cross-compiled `arm64-v8a/libtfqwen4_jni.so`, pinned `qwen4.manifest.json`, and licence notices).
+
 ## Build from Source
 
 ### Prerequisites
@@ -18,7 +22,14 @@ Offline voice and text chat for Android running **Qwen4-35B-A3B (NVFP4)** on dev
 - **Android SDK (API 35)** + **Android NDK r28c** (`ndk;28.2.13676358`)
 - **Gradle 8.8+** and **JDK 17/21**
 
-### One-Command Build (Native `.so` + Unit Tests + Debug APK)
+### Step 1: Apply the Android Engine Patch to `ThinkOffApp/TensorFold`
+
+```bash
+git clone --depth=1 --branch phone-preview https://github.com/ThinkOffApp/TensorFold.git ../TensorFold
+git -C ../TensorFold am "$(pwd)/engine-patch/0001-android-add-io_linux-FSR-reader-Qwen4-CPU-backend-Vu.patch"
+```
+
+### Step 2: Cross-Compile Native `.so`, Run Unit Tests, and Build APK
 
 ```bash
 ZIG=/path/to/zig ANDROID_NDK=/opt/android-sdk/ndk/28.2.13676358 ./scripts/build_android.sh

@@ -1,0 +1,3635 @@
+From 28b262110933d37e3f86dd3ed9bcc426ac6f107b Mon Sep 17 00:00:00 2001
+From: makssiful <305406053+makssiful@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:57:53 +0000
+Subject: [PATCH] android: add io_linux FSR reader, Qwen4 CPU backend,
+ Vulkan/memory probe, and arm64-v8a C/JNI build
+
+---
+ build.zig                                 |    1 +
+ docs/android-phone.md                     |   27 +
+ tools/android/build_android_lib.sh        |   56 ++
+ tools/android/tfqwen4.h                   |   63 ++
+ tools/android/tfqwen4_jni.c               |  269 ++++++
+ zig/build/qwen4_android.zig               |  132 +++
+ zig/qwen4_android_lib.zig                 |  614 ++++++++++++
+ zig/qwen4_android_tests.zig               |  251 +++++
+ zig/qwen4_core_host.zig                   |    1 +
+ zig/src/core/fsr/file.zig                 |   67 +-
+ zig/src/core/fsr/io_linux.zig             |  129 +++
+ zig/src/core/fsr/io_linux_test.zig        |   88 ++
+ zig/src/core/fsr/tests.zig                |    1 +
+ zig/src/families/qwen4/android_vulkan.zig |  336 +++++++
+ zig/src/families/qwen4/cpu_gpu.zig        | 1057 +++++++++++++++++++++
+ zig/src/families/qwen4/cpu_storage.zig    |  125 +++
+ zig/src/families/qwen4/device_weights.zig |    4 +-
+ zig/src/families/qwen4/expert_source.zig  |    9 +-
+ zig/src/families/qwen4/gpu_ops.zig        |    2 +-
+ zig/src/families/qwen4/qwen4.zig          |    4 +
+ zig/src/families/qwen4/read_pool.zig      |   24 +-
+ zig/src/families/qwen4/reader_fixture.zig |   36 +
+ zig/src/tensorfold.zig                    |    1 +
+ 23 files changed, 3276 insertions(+), 21 deletions(-)
+ create mode 100644 docs/android-phone.md
+ create mode 100755 tools/android/build_android_lib.sh
+ create mode 100644 tools/android/tfqwen4.h
+ create mode 100644 tools/android/tfqwen4_jni.c
+ create mode 100644 zig/build/qwen4_android.zig
+ create mode 100644 zig/qwen4_android_lib.zig
+ create mode 100644 zig/qwen4_android_tests.zig
+ create mode 100644 zig/src/core/fsr/io_linux.zig
+ create mode 100644 zig/src/core/fsr/io_linux_test.zig
+ create mode 100644 zig/src/families/qwen4/android_vulkan.zig
+ create mode 100644 zig/src/families/qwen4/cpu_gpu.zig
+ create mode 100644 zig/src/families/qwen4/cpu_storage.zig
+
+diff --git a/build.zig b/build.zig
+index f2da1ad6..961426c3 100644
+--- a/build.zig
++++ b/build.zig
+@@ -115,6 +115,7 @@ pub fn build(b: *std.Build) void {
+     @import("zig/build/qwen4.zig").steps(b, test_step);
+     @import("zig/build/qwen4_ios.zig").steps(b, draft_ids);
+     @import("zig/build/qwen4_app.zig").steps(b, draft_ids);
++    @import("zig/build/qwen4_android.zig").steps(b);
+     @import("zig/build/fsr.zig").steps(b, test_step);
+     @import("zig/build/kernel_symbols.zig").tests(b, test_step);
+     @import("zig/build/checkpoint_security.zig").tests(b, test_step);
+diff --git a/docs/android-phone.md b/docs/android-phone.md
+new file mode 100644
+index 00000000..185ec395
+--- /dev/null
++++ b/docs/android-phone.md
+@@ -0,0 +1,27 @@
++# TensorFold Qwen4 on Android (`android-preview`)
++
++Android (`aarch64-linux-android`, API 28+) port of ThinkOffApp's Qwen4 flash-streaming phone engine, implementing the foundation outlined in [ashhart/TensorFold#6714](https://github.com/ashhart/TensorFold/issues/6714):
++
++1. **Seccomp-safe flash streaming (`zig/src/core/fsr/file.zig`, `zig/src/core/fsr/io_linux.zig`):**
++   - Replaces Darwin `F_NOCACHE` + `aio_read` with POSIX `pread` worker threads plus `posix_fadvise(POSIX_FADV_RANDOM)` at open and `posix_fadvise(POSIX_FADV_DONTNEED)` after uncached reads (no `io_uring`, which Android's app seccomp blocks).
++   - Wired directly into `zig/src/families/qwen4/expert_source.zig`, `read_pool.zig`, and `device_weights.zig`.
++2. **Android CPU Qwen4 backend (`zig/src/families/qwen4/cpu_storage.zig`, `cpu_gpu.zig`):**
++   - Multi-threaded CPU backend implementing the complete `Engine(G)` / `Ops(G)` contract: BF16, MLX4, MLX8 (`TF_QWEN4_RESIDENT_Q8=1`), FP8, NVFP4, HyperConnections, GDN linear attention, QSA sparse indexed attention, PLE, and flash-streamed routed NVFP4 MoE experts via `expert_cache` + `io_linux`.
++   - Supports whole-prompt layer-major prefill (`prefill_layer_major.zig`).
++3. **Runtime Vulkan & memory probe (`zig/src/families/qwen4/android_vulkan.zig`):**
++   - Dynamically probes `libvulkan.so` via `dlopen` (Adreno/Mali GPU name, Vulkan API version, device-local heap, subgroup size, FP16/16-bit storage) and reads `/proc/meminfo` + `/proc/self/status` for RSS and Android budget-tier selection (6 / 8 / 12 / 16 GB).
++4. **C ABI + JNI (`zig/qwen4_android_lib.zig`, `tools/android/tfqwen4.h`, `tools/android/tfqwen4_jni.c`):**
++   - Exposes `tf_qwen4_open`, `tf_qwen4_chat`, `tf_qwen4_prime`, `tf_qwen4_reset`, `tf_qwen4_close`, `tf_qwen4_greedy`, `tf_qwen4_probe_device`, and `tf_qwen4_memory_rss`.
++
++## Build & Test Commands
++
++```bash
++# 1. FSR Linux/Android IO unit tests
++zig build test-fsr-host --summary all
++
++# 2. Android Qwen4 CPU backend, binary64 oracle, C ABI, and io_linux NVFP4 MoE flash-streaming tests
++zig build test-qwen4-android-host --summary all
++
++# 3. Cross-compile arm64-v8a static library + JNI shared library (16 KB page aligned)
++ZIG=/path/to/zig ANDROID_NDK=/opt/android-sdk/ndk/28.2.13676358 tools/android/build_android_lib.sh
++```
+diff --git a/tools/android/build_android_lib.sh b/tools/android/build_android_lib.sh
+new file mode 100755
+index 00000000..a16cf2a7
+--- /dev/null
++++ b/tools/android/build_android_lib.sh
+@@ -0,0 +1,56 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++# Cross-compile TensorFold Qwen4 for Android arm64-v8a (API 28+):
++#   1. Builds libtfqwen4.a via Zig 0.17.0 targeting aarch64-linux-android
++#   2. Links libtfqwen4_jni.so via Android NDK Clang with tools/android/tfqwen4_jni.c
++#
++# Usage:
++#   ZIG=/path/to/zig ANDROID_NDK=/opt/android-sdk/ndk/28.2.13676358 tools/android/build_android_lib.sh [OUT_DIR]
++
++ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
++ZIG="${ZIG:-$(command -v zig || echo /home/antigravity/.local/zig)}"
++ANDROID_NDK="${ANDROID_NDK:-/opt/android-sdk/ndk/28.2.13676358}"
++API_LEVEL="${API_LEVEL:-28}"
++OUT_DIR="${1:-$ROOT/zig-out/android/arm64-v8a}"
++
++if [ ! -x "$ZIG" ]; then
++    echo "error: Zig 0.17.0 not found (set ZIG=...)" >&2
++    exit 1
++fi
++if [ ! -d "$ANDROID_NDK" ]; then
++    echo "error: Android NDK not found at $ANDROID_NDK (set ANDROID_NDK=...)" >&2
++    exit 1
++fi
++
++HOST_OS="$(uname -s)"
++case "$HOST_OS" in
++    Linux)  HOST_TAG="linux-x86_64" ;;
++    Darwin) HOST_TAG="darwin-x86_64" ;;
++    *)      echo "error: unsupported host OS $HOST_OS" >&2; exit 1 ;;
++esac
++
++CLANG="$ANDROID_NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android${API_LEVEL}-clang"
++if [ ! -x "$CLANG" ]; then
++    echo "error: NDK clang not found at $CLANG" >&2
++    exit 1
++fi
++
++echo "==> Step 1: Zig cross-compiling libtfqwen4.a (aarch64-linux-android, API $API_LEVEL)..."
++(cd "$ROOT" && "$ZIG" build qwen4-android-lib -Dandroid-ndk="$ANDROID_NDK" -Dandroid-api="$API_LEVEL")
++
++mkdir -p "$OUT_DIR"
++LIB_A="$ROOT/zig-out/android/arm64-v8a/libtfqwen4.a"
++SO_OUT="$OUT_DIR/libtfqwen4_jni.so"
++
++echo "==> Step 2: Linking $SO_OUT with NDK clang..."
++"$CLANG" -shared -O3 -fPIC \
++    -I"$ROOT/tools/android" \
++    "$ROOT/tools/android/tfqwen4_jni.c" \
++    -Wl,--whole-archive "$LIB_A" -Wl,--no-whole-archive \
++    -llog -lm -ldl -Wl,-z,max-page-size=16384 \
++    -o "$SO_OUT"
++
++ls -lh "$LIB_A" "$SO_OUT"
++file "$SO_OUT" || true
++echo "==> Done: $SO_OUT"
+diff --git a/tools/android/tfqwen4.h b/tools/android/tfqwen4.h
+new file mode 100644
+index 00000000..7f25778e
+--- /dev/null
++++ b/tools/android/tfqwen4.h
+@@ -0,0 +1,63 @@
++// C entry of libtfqwen4.a for Android & Linux (zig/qwen4_android_lib.zig).
++// Set TF_QWEN4_ROUTED=1, TF_QWEN4_RESIDENT_Q8=1, TF_QWEN4_EXPERT_CACHE_MB, TF_QWEN4_CPU_THREADS,
++// and optional TF_QWEN4_SYSTEM in the environment (setenv) before the first call.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    double load_seconds, prefill_seconds, decode_seconds, decode_tokens_per_second;
++    uint32_t generated;
++    int32_t error_code;
++    char error_name[64];
++    uint32_t prompt_tokens, context_tokens;
++    double prefill_tokens_per_second;
++} TFQwen4Stats;
++
++typedef struct {
++    uint64_t total_ram_bytes;
++    uint64_t available_ram_bytes;
++    uint64_t rss_bytes;
++    uint64_t peak_rss_bytes;
++    uint32_t cpu_cores;
++    uint32_t budget_tier_gb;
++    uint32_t recommended_cache_mb;
++    uint32_t vulkan_available;
++    uint32_t vulkan_api_major;
++    uint32_t vulkan_api_minor;
++    uint32_t vulkan_vendor_id;
++    uint32_t vulkan_device_type;
++    uint64_t vulkan_device_local_bytes;
++    uint32_t vulkan_subgroup_size;
++    uint32_t vulkan_fp16;
++    uint32_t vulkan_storage_16bit;
++    char vulkan_device_name[128];
++    char active_backend[32];
++} TFQwen4DeviceInfo;
++
++typedef struct TFQwen4Session TFQwen4Session;
++typedef int (*TFQwen4Piece)(void *user, const char *utf8, size_t len);
++
++int tf_qwen4_greedy(const char *model_dir, const uint32_t *prompt, size_t prompt_len,
++                    uint32_t *out, size_t max_new, size_t context, TFQwen4Stats *stats);
++
++TFQwen4Session *tf_qwen4_open(const char *model_dir, size_t context, TFQwen4Stats *stats);
++
++int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len,
++                  size_t max_new, float temperature, TFQwen4Piece piece, void *user,
++                  TFQwen4Stats *stats);
++
++int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
++int tf_qwen4_reset(TFQwen4Session *session);
++void tf_qwen4_close(TFQwen4Session *session);
++
++int tf_qwen4_probe_device(TFQwen4DeviceInfo *out);
++int tf_qwen4_memory_rss(uint64_t *now_bytes, uint64_t *peak_bytes, uint64_t *avail_bytes);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/tools/android/tfqwen4_jni.c b/tools/android/tfqwen4_jni.c
+new file mode 100644
+index 00000000..0f18b54a
+--- /dev/null
++++ b/tools/android/tfqwen4_jni.c
+@@ -0,0 +1,269 @@
++// Android JNI bridge for TensorFold Qwen4 (links against libtfqwen4.a).
++#include <jni.h>
++#include <stdlib.h>
++#include <string.h>
++#include "tfqwen4.h"
++
++typedef struct {
++    JNIEnv *env;
++    jobject callback;
++    jmethodID on_token_method;
++} JniStreamCtx;
++
++static int jni_piece_trampoline(void *user, const char *utf8, size_t len) {
++    JniStreamCtx *ctx = (JniStreamCtx *)user;
++    if (!ctx || !ctx->callback || !ctx->on_token_method || len == 0) return 0;
++
++    jbyteArray arr = (*ctx->env)->NewByteArray(ctx->env, (jsize)len);
++    if (!arr) return 1;
++    (*ctx->env)->SetByteArrayRegion(ctx->env, arr, 0, (jsize)len, (const jbyte *)utf8);
++    jboolean stop = (*ctx->env)->CallBooleanMethod(ctx->env, ctx->callback, ctx->on_token_method, arr);
++    (*ctx->env)->DeleteLocalRef(ctx->env, arr);
++    if ((*ctx->env)->ExceptionCheck(ctx->env)) {
++        (*ctx->env)->ExceptionClear(ctx->env);
++        return 1;
++    }
++    return stop ? 1 : 0;
++}
++
++static void fill_stats_array(JNIEnv *env, jdoubleArray out_metrics, jlongArray out_counts,
++                             const TFQwen4Stats *s) {
++    if (out_metrics) {
++        jdouble m[5] = {
++            s->load_seconds,
++            s->prefill_seconds,
++            s->decode_seconds,
++            s->prefill_tokens_per_second,
++            s->decode_tokens_per_second,
++        };
++        (*env)->SetDoubleArrayRegion(env, out_metrics, 0, 5, m);
++    }
++    if (out_counts) {
++        jlong c[4] = {
++            (jlong)s->error_code,
++            (jlong)s->prompt_tokens,
++            (jlong)s->generated,
++            (jlong)s->context_tokens,
++        };
++        (*env)->SetLongArrayRegion(env, out_counts, 0, 4, c);
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeSetEnv(
++    JNIEnv *env, jclass clazz, jstring jkey, jstring jvalue, jboolean overwrite) {
++    (void)clazz;
++    const char *key = (*env)->GetStringUTFChars(env, jkey, NULL);
++    const char *value = (*env)->GetStringUTFChars(env, jvalue, NULL);
++    if (key && value) {
++        setenv(key, value, overwrite ? 1 : 0);
++    }
++    if (key) (*env)->ReleaseStringUTFChars(env, jkey, key);
++    if (value) (*env)->ReleaseStringUTFChars(env, jvalue, value);
++}
++
++JNIEXPORT jlong JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeOpen(
++    JNIEnv *env, jclass clazz, jstring jdir, jint context,
++    jdoubleArray out_metrics, jlongArray out_counts, jobjectArray out_error) {
++    (void)clazz;
++    const char *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
++    if (!dir) return 0;
++    TFQwen4Stats stats;
++    memset(&stats, 0, sizeof(stats));
++    TFQwen4Session *session = tf_qwen4_open(dir, (size_t)context, &stats);
++    (*env)->ReleaseStringUTFChars(env, jdir, dir);
++    fill_stats_array(env, out_metrics, out_counts, &stats);
++    if (out_error && stats.error_name[0] != '\0') {
++        jstring err = (*env)->NewStringUTF(env, stats.error_name);
++        if (err) {
++            (*env)->SetObjectArrayElement(env, out_error, 0, err);
++            (*env)->DeleteLocalRef(env, err);
++        }
++    }
++    return (jlong)(uintptr_t)session;
++}
++
++JNIEXPORT jint JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeChat(
++    JNIEnv *env, jclass clazz, jlong handle, jbyteArray jprompt_utf8, jint max_new,
++    jfloat temperature, jobject callback,
++    jdoubleArray out_metrics, jlongArray out_counts, jobjectArray out_error) {
++    (void)clazz;
++    TFQwen4Session *session = (TFQwen4Session *)(uintptr_t)handle;
++    if (!session) return -1;
++
++    jsize len = (*env)->GetArrayLength(env, jprompt_utf8);
++    jbyte *bytes = (*env)->GetByteArrayElements(env, jprompt_utf8, NULL);
++    if (!bytes && len > 0) return -1;
++
++    JniStreamCtx ctx = { env, callback, NULL };
++    if (callback) {
++        jclass cb_cls = (*env)->GetObjectClass(env, callback);
++        ctx.on_token_method = (*env)->GetMethodID(env, cb_cls, "onTokenBytes", "([B)Z");
++        (*env)->DeleteLocalRef(env, cb_cls);
++    }
++
++    TFQwen4Stats stats;
++    memset(&stats, 0, sizeof(stats));
++    int rc = tf_qwen4_chat(
++        session,
++        bytes ? (const char *)bytes : "",
++        (size_t)len,
++        (size_t)(max_new > 0 ? max_new : 1),
++        temperature,
++        callback ? jni_piece_trampoline : NULL,
++        callback ? &ctx : NULL,
++        &stats
++    );
++
++    if (bytes) (*env)->ReleaseByteArrayElements(env, jprompt_utf8, bytes, JNI_ABORT);
++    fill_stats_array(env, out_metrics, out_counts, &stats);
++    if (out_error && stats.error_name[0] != '\0') {
++        jstring err = (*env)->NewStringUTF(env, stats.error_name);
++        if (err) {
++            (*env)->SetObjectArrayElement(env, out_error, 0, err);
++            (*env)->DeleteLocalRef(env, err);
++        }
++    }
++    return (jint)rc;
++}
++
++JNIEXPORT jint JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativePrime(
++    JNIEnv *env, jclass clazz, jlong handle,
++    jdoubleArray out_metrics, jlongArray out_counts, jobjectArray out_error) {
++    (void)clazz;
++    TFQwen4Session *session = (TFQwen4Session *)(uintptr_t)handle;
++    if (!session) return -1;
++    TFQwen4Stats stats;
++    memset(&stats, 0, sizeof(stats));
++    int rc = tf_qwen4_prime(session, &stats);
++    fill_stats_array(env, out_metrics, out_counts, &stats);
++    if (out_error && stats.error_name[0] != '\0') {
++        jstring err = (*env)->NewStringUTF(env, stats.error_name);
++        if (err) {
++            (*env)->SetObjectArrayElement(env, out_error, 0, err);
++            (*env)->DeleteLocalRef(env, err);
++        }
++    }
++    return (jint)rc;
++}
++
++JNIEXPORT jint JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeReset(
++    JNIEnv *env, jclass clazz, jlong handle) {
++    (void)env;
++    (void)clazz;
++    TFQwen4Session *session = (TFQwen4Session *)(uintptr_t)handle;
++    if (!session) return -1;
++    return (jint)tf_qwen4_reset(session);
++}
++
++JNIEXPORT void JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeClose(
++    JNIEnv *env, jclass clazz, jlong handle) {
++    (void)env;
++    (void)clazz;
++    TFQwen4Session *session = (TFQwen4Session *)(uintptr_t)handle;
++    if (session) tf_qwen4_close(session);
++}
++
++JNIEXPORT jint JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeGreedy(
++    JNIEnv *env, jclass clazz, jstring jdir, jintArray jprompt_ids, jintArray jout_ids,
++    jint context, jdoubleArray out_metrics, jlongArray out_counts, jobjectArray out_error) {
++    (void)clazz;
++    const char *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
++    if (!dir) return -1;
++    jsize plen = (*env)->GetArrayLength(env, jprompt_ids);
++    jsize olen = (*env)->GetArrayLength(env, jout_ids);
++    jint *pbuf = (*env)->GetIntArrayElements(env, jprompt_ids, NULL);
++    jint *obuf = (*env)->GetIntArrayElements(env, jout_ids, NULL);
++    if (!pbuf || !obuf) {
++        if (pbuf) (*env)->ReleaseIntArrayElements(env, jprompt_ids, pbuf, JNI_ABORT);
++        if (obuf) (*env)->ReleaseIntArrayElements(env, jout_ids, obuf, JNI_ABORT);
++        (*env)->ReleaseStringUTFChars(env, jdir, dir);
++        return -1;
++    }
++
++    TFQwen4Stats stats;
++    memset(&stats, 0, sizeof(stats));
++    int rc = tf_qwen4_greedy(
++        dir,
++        (const uint32_t *)pbuf,
++        (size_t)plen,
++        (uint32_t *)obuf,
++        (size_t)olen,
++        (size_t)context,
++        &stats
++    );
++
++    (*env)->ReleaseIntArrayElements(env, jprompt_ids, pbuf, JNI_ABORT);
++    (*env)->ReleaseIntArrayElements(env, jout_ids, obuf, 0);
++    (*env)->ReleaseStringUTFChars(env, jdir, dir);
++    fill_stats_array(env, out_metrics, out_counts, &stats);
++    if (out_error && stats.error_name[0] != '\0') {
++        jstring err = (*env)->NewStringUTF(env, stats.error_name);
++        if (err) {
++            (*env)->SetObjectArrayElement(env, out_error, 0, err);
++            (*env)->DeleteLocalRef(env, err);
++        }
++    }
++    return (jint)rc;
++}
++
++JNIEXPORT jint JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeProbeDevice(
++    JNIEnv *env, jclass clazz, jlongArray out_longs, jobjectArray out_strings) {
++    (void)clazz;
++    TFQwen4DeviceInfo info;
++    memset(&info, 0, sizeof(info));
++    int rc = tf_qwen4_probe_device(&info);
++    if (out_longs) {
++        jlong vals[16] = {
++            (jlong)info.total_ram_bytes,
++            (jlong)info.available_ram_bytes,
++            (jlong)info.rss_bytes,
++            (jlong)info.peak_rss_bytes,
++            (jlong)info.cpu_cores,
++            (jlong)info.budget_tier_gb,
++            (jlong)info.recommended_cache_mb,
++            (jlong)info.vulkan_available,
++            (jlong)info.vulkan_api_major,
++            (jlong)info.vulkan_api_minor,
++            (jlong)info.vulkan_vendor_id,
++            (jlong)info.vulkan_device_type,
++            (jlong)info.vulkan_device_local_bytes,
++            (jlong)info.vulkan_subgroup_size,
++            (jlong)info.vulkan_fp16,
++            (jlong)info.vulkan_storage_16bit,
++        };
++        (*env)->SetLongArrayRegion(env, out_longs, 0, 16, vals);
++    }
++    if (out_strings) {
++        jstring gpu_name = (*env)->NewStringUTF(env, info.vulkan_device_name);
++        jstring backend_name = (*env)->NewStringUTF(env, info.active_backend);
++        if (gpu_name) {
++            (*env)->SetObjectArrayElement(env, out_strings, 0, gpu_name);
++            (*env)->DeleteLocalRef(env, gpu_name);
++        }
++        if (backend_name) {
++            (*env)->SetObjectArrayElement(env, out_strings, 1, backend_name);
++            (*env)->DeleteLocalRef(env, backend_name);
++        }
++    }
++    return (jint)rc;
++}
++
++JNIEXPORT void JNICALL
++Java_com_thinkoff_tensorfold_engine_NativeBridge_nativeMemoryRss(
++    JNIEnv *env, jclass clazz, jlongArray out_bytes) {
++    (void)clazz;
++    uint64_t now_b = 0, peak_b = 0, avail_b = 0;
++    tf_qwen4_memory_rss(&now_b, &peak_b, &avail_b);
++    if (out_bytes) {
++        jlong vals[3] = { (jlong)now_b, (jlong)peak_b, (jlong)avail_b };
++        (*env)->SetLongArrayRegion(env, out_bytes, 0, 3, vals);
++    }
++}
+diff --git a/zig/build/qwen4_android.zig b/zig/build/qwen4_android.zig
+new file mode 100644
+index 00000000..db83c1e1
+--- /dev/null
++++ b/zig/build/qwen4_android.zig
+@@ -0,0 +1,132 @@
++//! Android (aarch64-linux-android) Qwen4 static library & Linux host verification build steps:
++//!   - `zig build test-qwen4-android-host`: runs CPU backend, Vulkan/memory probe, C ABI, and io_linux NVFP4 MoE tests
++//!   - `zig build qwen4-android-lib -Dandroid-ndk=DIR`: cross-compiles zig-out/android/arm64-v8a/libtfqwen4.a
++//!     for aarch64-linux-android (API 28+) and installs tfqwen4.h + tfqwen4_jni.c
++const std = @import("std");
++
++fn qwen4CoreModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, pic: ?bool) *std.Build.Module {
++    const core = b.createModule(.{
++        .root_source_file = b.path("zig/qwen4_core_host.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++    });
++    const lanes = b.createModule(.{
++        .root_source_file = b.path("zig/src/core/lanes/lanes.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++    });
++    const api = b.createModule(.{
++        .root_source_file = b.path("zig/src/core/engine_api.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++        .imports = &.{.{ .name = "lanes", .module = lanes }},
++    });
++    core.addImport("lanes", lanes);
++    core.addImport("engine_api", api);
++    return core;
++}
++
++fn androidEngineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, family: *std.Build.Module, pic: ?bool) *std.Build.Module {
++    const tok = b.createModule(.{
++        .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++    });
++    const tmpl = b.createModule(.{
++        .root_source_file = b.path("zig/src/core/template/template.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++    });
++    return b.createModule(.{
++        .root_source_file = b.path("zig/qwen4_android_lib.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .pic = pic,
++        .imports = &.{
++            .{ .name = "qwen4", .module = family },
++            .{ .name = "tokenizer", .module = tok },
++            .{ .name = "template", .module = tmpl },
++        },
++    });
++}
++
++pub fn steps(b: *std.Build) void {
++    // 1. Linux/host verification suite (no Android device required).
++    const host_core = qwen4CoreModule(b, b.graph.host, .ReleaseSafe, null);
++    const host_family = @import("qwen4.zig").module(b, b.graph.host, .ReleaseSafe, host_core);
++    const host_app = androidEngineModule(b, b.graph.host, .ReleaseSafe, host_family, null);
++    const test_mod = b.createModule(.{
++        .root_source_file = b.path("zig/qwen4_android_tests.zig"),
++        .target = b.graph.host,
++        .optimize = .ReleaseSafe,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "qwen4", .module = host_family },
++            .{ .name = "android_app", .module = host_app },
++        },
++    });
++    const test_run = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
++    b.step("test-qwen4-android-host", "Android/Linux Qwen4 CPU backend, binary64 oracle, C ABI, and io_linux NVFP4 flash-streaming tests")
++        .dependOn(&test_run.step);
++
++    // 2. Android aarch64-linux-android static library cross-compile (PIC enabled for linking into libtfqwen4_jni.so).
++    const ndk_opt = b.option([]const u8, "android-ndk", "Path to Android NDK root (e.g. /opt/android-sdk/ndk/28.2.13676358)");
++    const api_level = b.option(u32, "android-api", "Android API level (default 28)") orelse 28;
++
++    const android_target = b.resolveTargetQuery(.{
++        .cpu_arch = .aarch64,
++        .os_tag = .linux,
++        .abi = .android,
++        .os_version_min = .{ .semver = .{ .major = 5, .minor = 10, .patch = 0 } },
++    });
++    const android_core = qwen4CoreModule(b, android_target, .ReleaseFast, true);
++    const android_family = @import("qwen4.zig").module(b, android_target, .ReleaseFast, android_core);
++    android_family.pic = true;
++    const android_mod = androidEngineModule(b, android_target, .ReleaseFast, android_family, true);
++    const lib = b.addLibrary(.{
++        .name = "tfqwen4",
++        .linkage = .static,
++        .root_module = android_mod,
++    });
++    lib.bundle_compiler_rt = true;
++
++    const lib_step = b.step("qwen4-android-lib", "Cross-compile libtfqwen4.a for aarch64-linux-android (pass -Dandroid-ndk=DIR)");
++    if (ndk_opt) |ndk| {
++        const host_tag = switch (b.graph.host.result.os.tag) {
++            .linux => "linux-x86_64",
++            .macos => "darwin-x86_64",
++            else => "linux-x86_64",
++        };
++        const sysroot = b.fmt("{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk, host_tag });
++        const libc_txt = b.fmt(
++            \\include_dir={s}/usr/include
++            \\sys_include_dir={s}/usr/include/aarch64-linux-android
++            \\cc_dir={s}/usr/lib/aarch64-linux-android/{d}
++            \\crt_dir={s}/usr/lib/aarch64-linux-android/{d}
++            \\msvc_lib_dir=
++            \\kernel32_lib_dir=
++            \\darwin_sdk_dir=
++            \\
++        , .{ sysroot, sysroot, sysroot, api_level, sysroot, api_level });
++        const wf = b.addWriteFiles();
++        lib.setLibCFile(wf.add("android-aarch64-libc.txt", libc_txt));
++        lib_step.dependOn(&b.addInstallArtifact(lib, .{
++            .dest_dir = .{ .override = .{ .custom = "android/arm64-v8a" } },
++        }).step);
++        lib_step.dependOn(&b.addInstallFileWithDir(b.path("tools/android/tfqwen4.h"), .{ .custom = "android" }, "tfqwen4.h").step);
++        lib_step.dependOn(&b.addInstallFileWithDir(b.path("tools/android/tfqwen4_jni.c"), .{ .custom = "android" }, "tfqwen4_jni.c").step);
++    } else {
++        lib_step.dependOn(&b.addFail("qwen4-android-lib requires -Dandroid-ndk=/path/to/ndk").step);
++    }
++}
+diff --git a/zig/qwen4_android_lib.zig b/zig/qwen4_android_lib.zig
+new file mode 100644
+index 00000000..a072378a
+--- /dev/null
++++ b/zig/qwen4_android_lib.zig
+@@ -0,0 +1,614 @@
++//! Android & Linux C ABI entry for Qwen4-35B-A3B (libtfqwen4.a / libtfqwen4_jni.so).
++//! Mirrors zig/qwen4_app_lib.zig (iOS) on one flash-streamed CPU/Vulkan-probed Qwen4 stream:
++//!   - tf_qwen4_greedy: exact greedy decode check against the reference token IDs
++//!   - tf_qwen4_open / chat / prime / reset / close: persistent chat session with Jinja chat template & tokenizer
++//!   - tf_qwen4_probe_device: runtime /proc/meminfo + libvulkan.so GPU capability & budget tier probe
++//!   - tf_qwen4_set_env: helper for JNI to configure TF_QWEN4_* switches cleanly from Kotlin
++const std = @import("std");
++const F = @import("qwen4").family;
++const G = F.cpu_gpu.Gpu;
++const B = G.Storage;
++const E = F.engine.Engine(G);
++const probe_mod = F.android_vulkan;
++
++const tokenizer = @import("tokenizer");
++const template = @import("template");
++
++pub const Stats = extern struct {
++    load_seconds: f64 = 0,
++    prefill_seconds: f64 = 0,
++    decode_seconds: f64 = 0,
++    decode_tokens_per_second: f64 = 0,
++    generated: u32 = 0,
++    error_code: i32 = 0,
++    error_name: [64]u8 = @splat(0),
++    prompt_tokens: u32 = 0,
++    context_tokens: u32 = 0,
++    prefill_tokens_per_second: f64 = 0,
++};
++
++pub const DeviceInfo = probe_mod.DeviceInfo;
++
++/// Returns nonzero to stop the turn. `bytes` is a complete UTF-8 piece (not NUL-terminated).
++pub const Piece = *const fn (user: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) c_int;
++
++const split = struct {
++    const large = 1 << 20;
++    const Alignment = std.mem.Alignment;
++    fn pick(len: usize) std.mem.Allocator {
++        return if (len >= large) std.heap.page_allocator else std.heap.c_allocator;
++    }
++    fn alloc(_: *anyopaque, len: usize, alignment: Alignment, ret: usize) ?[*]u8 {
++        const a = pick(len);
++        return a.vtable.alloc(a.ptr, len, alignment, ret);
++    }
++    fn resize(_: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret: usize) bool {
++        if ((memory.len >= large) != (new_len >= large)) return false;
++        const a = pick(memory.len);
++        return a.vtable.resize(a.ptr, memory, alignment, new_len, ret);
++    }
++    fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret: usize) ?[*]u8 {
++        if ((memory.len >= large) != (new_len >= large)) return null;
++        const a = pick(memory.len);
++        return a.vtable.remap(a.ptr, memory, alignment, new_len, ret);
++    }
++    fn free(_: *anyopaque, memory: []u8, alignment: Alignment, ret: usize) void {
++        const a = pick(memory.len);
++        a.vtable.free(a.ptr, memory, alignment, ret);
++    }
++    const allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
++};
++
++fn now() f64 {
++    var t: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t);
++    return @as(f64, @floatFromInt(t.sec)) + @as(f64, @floatFromInt(t.nsec)) * 1e-9;
++}
++
++fn bf16(h: u16) f32 {
++    return @bitCast(@as(u32, h) << 16);
++}
++
++fn argmax(logits: []const u16) u32 {
++    var best: usize = 0;
++    var bv: f32 = -std.math.inf(f32);
++    for (logits, 0..) |h, i| {
++        const v = bf16(h);
++        if (v > bv) {
++            bv = v;
++            best = i;
++        }
++    }
++    return @intCast(best);
++}
++
++fn computeBudget() u64 {
++    const mem = probe_mod.readMemory();
++    if (mem.available_ram_bytes > 0) {
++        // Leave headroom for Android OS + app heap; allow up to 85% of available or total-2GB.
++        return @max(mem.available_ram_bytes, 4 * 1024 * 1024 * 1024);
++    }
++    return 8 * 1024 * 1024 * 1024;
++}
++
++fn setError(stats: *Stats, err: anyerror) void {
++    const name = @errorName(err);
++    const n = @min(name.len, stats.error_name.len - 1);
++    stats.error_name = @splat(0);
++    @memcpy(stats.error_name[0..n], name[0..n]);
++    stats.error_code = 1;
++}
++
++fn runGreedy(dir: []const u8, prompt: []const u32, out: []u32, context: usize, stats: *Stats) !void {
++    const a = split.allocator;
++    var threaded: std.Io.Threaded = .init_single_threaded;
++    const io = threaded.io();
++    const t0 = now();
++    var b: B = .{ .a = a };
++    var p: F.Problem = .{};
++    const e = E.open(a, io, dir, &b, .{
++        .capacity = context,
++        .window = 16,
++        .streams = 1,
++        .budget = computeBudget(),
++        .lean = true,
++    }, &p, F.cpu_gpu.Loader{}) catch |err| {
++        if (p.name().len > 0) std.log.err("qwen4 android open refused {s}", .{p.name()});
++        return err;
++    };
++    defer e.close() catch {};
++    const slot = try e.lease();
++    stats.load_seconds = now() - t0;
++
++    const t1 = now();
++    var at: usize = 0;
++    while (at < prompt.len) {
++        const end = @min(prompt.len, at + 16);
++        try e.forward(&.{.{ .state = &slot.state, .tokens = prompt[at..end] }}, E.NoDraw{}, &p);
++        try e.keep(slot, end - at);
++        try b.drain();
++        at = end;
++    }
++    const vocab = e.c.vocab;
++    const logits: [*]const u16 = @ptrCast(@alignCast(slot.last.contents()));
++    var token = argmax(logits[0..vocab]);
++    stats.prefill_seconds = now() - t1;
++    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(prompt.len)) / stats.prefill_seconds;
++
++    const t2 = now();
++    for (out, 0..) |*o, i| {
++        o.* = token;
++        stats.generated = @intCast(i + 1);
++        if (i + 1 == out.len) break;
++        try e.forward(&.{.{ .state = &slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p);
++        try e.keep(slot, 1);
++        try b.drain();
++        token = argmax(logits[0..vocab]);
++    }
++    stats.decode_seconds = now() - t2;
++    if (out.len > 1 and stats.decode_seconds > 0) {
++        stats.decode_tokens_per_second = @as(f64, @floatFromInt(out.len - 1)) / stats.decode_seconds;
++    }
++    try e.release(slot);
++}
++
++const Message = struct { role: []const u8, content: []u8 };
++
++pub const Session = struct {
++    a: std.mem.Allocator,
++    threaded: std.Io.Threaded,
++    b: B,
++    e: *E,
++    slot: *E.Slot,
++    tok: tokenizer.Tokenizer,
++    compiled: template.Compiled,
++    arena: std.heap.ArenaAllocator,
++    specials: std.json.Value,
++    eos: []const u32,
++    im_end: u32,
++    context: usize,
++    system: []const u8 = "",
++    history: std.ArrayList(Message) = .empty,
++    said: std.ArrayList(u8) = .empty,
++    pending: std.ArrayList(u32) = .empty,
++    open: ?usize = null,
++    last_prompt: std.ArrayList(u32) = .empty,
++    last_ids: std.ArrayList(u32) = .empty,
++    rng: u64,
++};
++
++fn readJsonValue(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) std.json.Value {
++    const path = std.fs.path.join(a, &.{ dir, name }) catch return .null;
++    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return .null;
++    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch .null;
++}
++
++fn openSession(dir: []const u8, context: usize, stats: *Stats) !*Session {
++    const a = split.allocator;
++    const s = try a.create(Session);
++    errdefer a.destroy(s);
++    s.* = .{
++        .a = a,
++        .threaded = .init_single_threaded,
++        .b = .{ .a = a },
++        .e = undefined,
++        .slot = undefined,
++        .tok = undefined,
++        .compiled = undefined,
++        .arena = .init(a),
++        .specials = .null,
++        .eos = &.{},
++        .im_end = 0,
++        .context = context,
++        .rng = @bitCast(@as(i64, @intFromFloat(now() * 1e6)) | 1),
++    };
++    errdefer s.arena.deinit();
++    const io = s.threaded.io();
++    const t0 = now();
++
++    const ja = s.arena.allocator();
++    s.tok = try tokenizer.loadTokenizer(io, a, dir);
++    errdefer s.tok.deinit();
++    const source = blk: {
++        for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
++            const path = try std.fs.path.join(ja, &.{ dir, name });
++            if (std.Io.Dir.cwd().readFileAlloc(io, path, ja, .limited(16 << 20))) |text| break :blk text else |_| {}
++        }
++        return error.NoChatTemplate;
++    };
++    var diag: template.Diag = .{};
++    s.compiled = template.compile(a, source, &diag) catch |err| {
++        if (diag.msg.len > 0) std.log.err("qwen4 chat template: {s}", .{diag.msg});
++        return err;
++    };
++    errdefer s.compiled.deinit();
++
++    const config = readJsonValue(ja, io, dir, "tokenizer_config.json");
++    var globals: std.json.ObjectMap = .empty;
++    if (config == .object) {
++        var it = config.object.iterator();
++        while (it.next()) |entry| {
++            if (!std.mem.endsWith(u8, entry.key_ptr.*, "_token")) continue;
++            switch (entry.value_ptr.*) {
++                .string => try globals.put(ja, entry.key_ptr.*, entry.value_ptr.*),
++                .object => |o| if (o.get("content")) |c| if (c == .string) try globals.put(ja, entry.key_ptr.*, c),
++                else => {},
++            }
++        }
++    }
++    try globals.put(ja, "thinking_mode", .{ .string = "chat" });
++    s.specials = .{ .object = globals };
++    if (std.c.getenv("TF_QWEN4_SYSTEM")) |v| s.system = try ja.dupe(u8, std.mem.span(v));
++
++    const vocab_n = s.tok.id_to_token.tokens.items.len;
++    const model_config = readJsonValue(ja, io, dir, "config.json");
++    const generation = readJsonValue(ja, io, dir, "generation_config.json");
++    const bound = try tokenizer.eos.vocabulary(model_config, vocab_n);
++    var eos: std.ArrayList(u32) = .empty;
++    try eos.appendSlice(ja, try tokenizer.eos.resolve(ja, model_config, generation, bound));
++    s.im_end = s.tok.specialTokenId("<|im_end|>") orelse return error.NoImEnd;
++    try tokenizer.eos.appendId(ja, &eos, s.im_end, bound);
++    s.eos = eos.items;
++
++    var p: F.Problem = .{};
++    s.e = E.open(a, io, dir, &s.b, .{
++        .capacity = context,
++        .window = 16,
++        .streams = 1,
++        .budget = computeBudget(),
++        .lean = true,
++    }, &p, F.cpu_gpu.Loader{}) catch |err| {
++        if (p.name().len > 0) std.log.err("qwen4 android open refused {s}", .{p.name()});
++        return err;
++    };
++    errdefer s.e.close() catch {};
++    s.slot = try s.e.lease();
++    stats.load_seconds = now() - t0;
++    return s;
++}
++
++fn clearConversation(s: *Session) void {
++    for (s.history.items) |m| s.a.free(m.content);
++    s.history.clearRetainingCapacity();
++    s.said.clearRetainingCapacity();
++    s.pending.clearRetainingCapacity();
++    s.open = null;
++}
++
++fn resetStream(s: *Session) !void {
++    try s.e.release(s.slot);
++    s.slot = try s.e.lease();
++}
++
++fn renderStarts(s: *Session, a: std.mem.Allocator, starts: ?*[]usize) !template.Str {
++    var list: std.json.Array = .init(a);
++    if (s.system.len > 0) {
++        var o: std.json.ObjectMap = .empty;
++        try o.put(a, "role", .{ .string = "system" });
++        try o.put(a, "content", .{ .string = s.system });
++        try list.append(.{ .object = o });
++    }
++    for (s.history.items) |m| {
++        var o: std.json.ObjectMap = .empty;
++        try o.put(a, "role", .{ .string = m.role });
++        try o.put(a, "content", .{ .string = m.content });
++        try list.append(.{ .object = o });
++    }
++    var context: std.json.ObjectMap = .empty;
++    try context.put(a, "enable_thinking", .{ .bool = false });
++    var diag: template.Diag = .{};
++    return template.renderMarked(a, &s.compiled, .{ .array = list }, .null, .{ .object = context }, s.specials, true, &diag, starts) catch |err| {
++        if (diag.msg.len > 0) std.log.err("qwen4 chat template: {s}", .{diag.msg});
++        return err;
++    };
++}
++
++fn encodeFrom(s: *Session, a: std.mem.Allocator, r: template.Str, start: usize) ![]u32 {
++    const text = r.s[start..];
++    var spans: std.ArrayList(template.Span) = .empty;
++    for (r.spans) |sp| if (sp[1] > start) try spans.append(a, .{ @max(start, sp[0]) - start, sp[1] - start });
++    if (spans.items.len == 0) return s.tok.encode(a, text);
++    return s.tok.encodeMasked(a, text, spans.items);
++}
++
++fn encodeRange(s: *Session, a: std.mem.Allocator, r: template.Str, start: usize, end: usize) ![]u32 {
++    var spans: std.ArrayList(template.Span) = .empty;
++    for (r.spans) |sp| if (sp[1] > start and sp[0] < end) try spans.append(a, .{ @max(start, sp[0]) - start, @min(end, sp[1]) - start });
++    if (spans.items.len == 0) return s.tok.encode(a, r.s[start..end]);
++    return s.tok.encodeMasked(a, r.s[start..end], spans.items);
++}
++
++fn sample(s: *Session, logits: []const u16, temperature: f32) u32 {
++    if (!(temperature > 0)) return argmax(logits);
++    const k = 20;
++    var ids: [k]u32 = undefined;
++    var vals: [k]f32 = @splat(-std.math.inf(f32));
++    for (logits, 0..) |h, i| {
++        const v = bf16(h);
++        if (!(v > vals[k - 1])) continue;
++        var j: usize = k - 1;
++        while (j > 0 and vals[j - 1] < v) : (j -= 1) {
++            vals[j] = vals[j - 1];
++            ids[j] = ids[j - 1];
++        }
++        vals[j] = v;
++        ids[j] = @intCast(i);
++    }
++    var probs: [k]f32 = undefined;
++    var total: f32 = 0;
++    for (&probs, vals) |*pr, v| {
++        pr.* = @exp((v - vals[0]) / temperature);
++        total += pr.*;
++    }
++    var keep: usize = 0;
++    var mass: f32 = 0;
++    while (keep < k) {
++        mass += probs[keep] / total;
++        keep += 1;
++        if (mass >= 0.95) break;
++    }
++    s.rng ^= s.rng << 13;
++    s.rng ^= s.rng >> 7;
++    s.rng ^= s.rng << 17;
++    const u = @as(f32, @floatFromInt(s.rng >> 40)) / @as(f32, 1 << 24);
++    var acc: f32 = 0;
++    var kept_total: f32 = 0;
++    for (probs[0..keep]) |pr| kept_total += pr;
++    for (probs[0..keep], 0..) |pr, i| {
++        acc += pr / kept_total;
++        if (u < acc) return ids[i];
++    }
++    return ids[keep - 1];
++}
++
++fn completeUtf8(bytes: []const u8) usize {
++    var end = bytes.len;
++    var back: usize = 0;
++    while (end > 0 and back < 4) : (back += 1) {
++        const c = bytes[end - 1];
++        if (c & 0xC0 != 0x80) {
++            const need: usize = if (c < 0x80) 1 else if (c >> 5 == 0b110) 2 else if (c >> 4 == 0b1110) 3 else if (c >> 3 == 0b11110) 4 else 1;
++            return if (need <= back + 1) bytes.len else end - 1;
++        }
++        end -= 1;
++    }
++    return bytes.len;
++}
++
++fn prefill(s: *Session, ids: []const u32) !void {
++    var p: F.Problem = .{};
++    if (try s.e.prefillLayerMajor(s.slot, ids, &p)) return;
++    var at: usize = 0;
++    while (at < ids.len) {
++        const end = @min(ids.len, at + 16);
++        try s.e.forward(&.{.{ .state = &s.slot.state, .tokens = ids[at..end] }}, E.NoDraw{}, &p);
++        try s.e.keep(s.slot, end - at);
++        try s.b.drain();
++        at = end;
++    }
++}
++
++fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
++    const a = s.a;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const ta = arena.allocator();
++    if (!s.e.healthy()) return error.Qwen4EngineFailed;
++    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, text) });
++    var committed = false;
++    defer if (!committed) {
++        const m = s.history.pop().?;
++        a.free(m.content);
++    };
++    const rendered = try renderStarts(s, ta, null);
++    var ids: std.ArrayList(u32) = .empty;
++    var incremental = s.said.items.len > 0 and std.mem.startsWith(u8, rendered.s, s.said.items) and (s.open != null or std.mem.endsWith(u8, s.said.items, "<|im_end|>"));
++    if (incremental) if (s.open) |from| {
++        const whole = try encodeFrom(s, ta, rendered, from);
++        const fed = try encodeRange(s, ta, rendered, from, s.said.items.len);
++        const rest = try encodeFrom(s, ta, rendered, s.said.items.len);
++        incremental = whole.len == fed.len + rest.len and std.mem.eql(u32, whole[0..fed.len], fed) and std.mem.eql(u32, whole[fed.len..], rest);
++    };
++    s.open = null;
++    if (incremental) {
++        try ids.appendSlice(ta, s.pending.items);
++        try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, s.said.items.len));
++    } else {
++        try resetStream(s);
++        try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, 0));
++    }
++    if (s.slot.state.pos + ids.items.len + max_new + 1 > s.context) return error.ContextFull;
++    s.last_prompt.clearRetainingCapacity();
++    try s.last_prompt.appendSlice(a, ids.items);
++    s.last_ids.clearRetainingCapacity();
++    s.said.clearRetainingCapacity();
++    s.pending.clearRetainingCapacity();
++    stats.prompt_tokens = @intCast(ids.items.len);
++
++    const t1 = now();
++    prefill(s, ids.items) catch |err| {
++        resetStream(s) catch {};
++        return err;
++    };
++    const vocab = s.e.c.vocab;
++    const logits: [*]const u16 = @ptrCast(@alignCast(s.slot.last.contents()));
++    stats.prefill_seconds = now() - t1;
++    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
++
++    const t2 = now();
++    var bytes: std.ArrayList(u8) = .empty;
++    var sent: usize = 0;
++    var stopped_by_eos = false;
++    var p: F.Problem = .{};
++    var fed_decode: usize = 0;
++    while (true) {
++        const token = sample(s, logits[0..vocab], temperature);
++        try s.last_ids.append(a, token);
++        if (std.mem.indexOfScalar(u32, s.eos, token) != null) {
++            stopped_by_eos = true;
++            break;
++        }
++        const raw = s.tok.tokenBytes(ta, token) catch null;
++        if (raw) |r| try bytes.appendSlice(ta, r) else {
++            const all = try s.tok.decode(ta, s.last_ids.items, false);
++            bytes.clearRetainingCapacity();
++            try bytes.appendSlice(ta, all);
++        }
++        stats.generated = @intCast(s.last_ids.items.len);
++        const ready = completeUtf8(bytes.items);
++        var stop = false;
++        if (ready > sent) {
++            if (piece) |f| stop = f(user, bytes.items[sent..ready].ptr, ready - sent) != 0;
++            sent = ready;
++        }
++        if (stop or s.last_ids.items.len >= max_new) break;
++        s.e.forward(&.{.{ .state = &s.slot.state, .tokens = &.{token} }}, E.NoDraw{}, &p) catch |err| {
++            resetStream(s) catch {};
++            return err;
++        };
++        s.e.keep(s.slot, 1) catch |err| {
++            resetStream(s) catch {};
++            return err;
++        };
++        try s.b.drain();
++        fed_decode += 1;
++    }
++    stats.decode_seconds = now() - t2;
++    if (fed_decode > 0 and stats.decode_seconds > 0) stats.decode_tokens_per_second = @as(f64, @floatFromInt(fed_decode)) / stats.decode_seconds;
++    if (sent < bytes.items.len) if (piece) |f| {
++        _ = f(user, bytes.items[sent..].ptr, bytes.items.len - sent);
++    };
++    const reply_ids = if (stopped_by_eos) s.last_ids.items[0 .. s.last_ids.items.len - 1] else s.last_ids.items;
++    const content = try s.tok.decode(a, reply_ids, false);
++    errdefer a.free(content);
++    try s.history.append(a, .{ .role = "assistant", .content = content });
++    committed = true;
++    if (!stopped_by_eos and reply_ids.len > 0) try s.pending.append(a, reply_ids[reply_ids.len - 1]);
++    try s.pending.append(a, s.im_end);
++    try s.said.appendSlice(a, rendered.s);
++    try s.said.appendSlice(a, content);
++    try s.said.appendSlice(a, "<|im_end|>");
++    stats.context_tokens = @intCast(s.slot.state.pos + s.pending.items.len);
++}
++
++fn primeStream(s: *Session, stats: *Stats) !void {
++    if (s.open != null) return;
++    const a = s.a;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const ta = arena.allocator();
++    if (!s.e.healthy()) return error.Qwen4EngineFailed;
++    const fresh = s.said.items.len == 0;
++    if (fresh and s.history.items.len > 0) return;
++    const stand_in = "x";
++    try s.history.append(a, .{ .role = "user", .content = try a.dupe(u8, stand_in) });
++    defer {
++        const m = s.history.pop().?;
++        a.free(m.content);
++    }
++    var starts: []usize = &.{};
++    const rendered = try renderStarts(s, ta, &starts);
++    if (starts.len == 0 or rendered.spans.len == 0) return;
++    const content = rendered.spans[rendered.spans.len - 1];
++    const begin = starts[starts.len - 1];
++    if (content[0] < begin or !std.mem.eql(u8, rendered.s[content[0]..content[1]], stand_in)) return;
++    const end = content[0];
++    const mark = "<|im_start|>";
++    const from = std.mem.lastIndexOf(u8, rendered.s[0..end], mark) orelse return;
++    if (from < begin) return;
++    var ids: std.ArrayList(u32) = .empty;
++    if (fresh) {
++        try ids.appendSlice(ta, try encodeRange(s, ta, rendered, 0, end));
++    } else {
++        if (!std.mem.startsWith(u8, rendered.s, s.said.items) or !std.mem.endsWith(u8, s.said.items, "<|im_end|>") or s.said.items.len > from) return;
++        try ids.appendSlice(ta, s.pending.items);
++        try ids.appendSlice(ta, try encodeRange(s, ta, rendered, s.said.items.len, end));
++    }
++    if (ids.items.len == 0) return;
++    if (fresh) try resetStream(s);
++    if (s.slot.state.pos + ids.items.len + 2 > s.context) return;
++    s.last_prompt.clearRetainingCapacity();
++    try s.last_prompt.appendSlice(a, ids.items);
++    s.said.clearRetainingCapacity();
++    s.pending.clearRetainingCapacity();
++    stats.prompt_tokens = @intCast(ids.items.len);
++    const t1 = now();
++    prefill(s, ids.items) catch |err| {
++        resetStream(s) catch {};
++        return err;
++    };
++    stats.prefill_seconds = now() - t1;
++    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
++    try s.said.appendSlice(a, rendered.s[0..end]);
++    s.open = from;
++    stats.context_tokens = @intCast(s.slot.state.pos);
++}
++
++pub export fn tf_qwen4_greedy(dir: [*:0]const u8, prompt: [*]const u32, prompt_len: usize, out: [*]u32, max_new: usize, context: usize, stats: *Stats) c_int {
++    stats.* = .{};
++    runGreedy(std.mem.span(dir), prompt[0..prompt_len], out[0..max_new], context, stats) catch |err| {
++        setError(stats, err);
++        return 1;
++    };
++    return 0;
++}
++
++pub export fn tf_qwen4_open(dir: [*:0]const u8, context: usize, stats: *Stats) ?*Session {
++    stats.* = .{};
++    return openSession(std.mem.span(dir), context, stats) catch |err| {
++        setError(stats, err);
++        return null;
++    };
++}
++
++pub export fn tf_qwen4_chat(s: *Session, text: [*]const u8, text_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
++    stats.* = .{};
++    chatTurn(s, text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
++        setError(stats, err);
++        return 1;
++    };
++    return 0;
++}
++
++pub export fn tf_qwen4_prime(s: *Session, stats: *Stats) c_int {
++    stats.* = .{};
++    primeStream(s, stats) catch |err| {
++        setError(stats, err);
++        return 1;
++    };
++    return 0;
++}
++
++pub export fn tf_qwen4_reset(s: *Session) c_int {
++    clearConversation(s);
++    resetStream(s) catch return 1;
++    return 0;
++}
++
++pub export fn tf_qwen4_close(s: *Session) void {
++    clearConversation(s);
++    s.history.deinit(s.a);
++    s.said.deinit(s.a);
++    s.pending.deinit(s.a);
++    s.last_prompt.deinit(s.a);
++    s.last_ids.deinit(s.a);
++    s.e.release(s.slot) catch {};
++    s.e.close() catch {};
++    s.compiled.deinit();
++    s.tok.deinit();
++    s.arena.deinit();
++    s.a.destroy(s);
++}
++
++pub export fn tf_qwen4_probe_device(out: *DeviceInfo) c_int {
++    out.* = probe_mod.probe();
++    return 0;
++}
++
++pub export fn tf_qwen4_memory_rss(now_bytes: *u64, peak_bytes: *u64, avail_bytes: *u64) c_int {
++    const m = probe_mod.readMemory();
++    now_bytes.* = m.rss_bytes;
++    peak_bytes.* = m.peak_rss_bytes;
++    avail_bytes.* = m.available_ram_bytes;
++    return 0;
++}
+diff --git a/zig/qwen4_android_tests.zig b/zig/qwen4_android_tests.zig
+new file mode 100644
+index 00000000..31fb8c0b
+--- /dev/null
++++ b/zig/qwen4_android_tests.zig
+@@ -0,0 +1,251 @@
++//! Host verification suite for the Android/Linux Qwen4 engine:
++//!   1. CpuStorage and Android Vulkan/memory probe unit tests
++//!   2. Full Engine(cpu_gpu.Gpu) forward pass against TensorFold's real binary64 oracle (native-dense.json)
++//!   3. End-to-end C ABI tf_qwen4_greedy verification on a synthetic Qwen4 checkpoint
++//!   4. Routed NVFP4 MoE flash-streaming parity: resident vs TF_QWEN4_EXPERT_CACHE_MB (fsr/io_linux)
++const std = @import("std");
++const F = @import("qwen4").family;
++const app = @import("android_app");
++const sys = @import("sys");
++
++test {
++    _ = F.cpu_storage;
++    _ = F.android_vulkan;
++}
++
++const Oracle = struct {
++    schema: u32,
++    oracle: []const u8,
++    tokens: []const u32,
++    logits: [][]f64,
++    picks: []const u32,
++    trace: std.json.Value,
++};
++
++test "Qwen4 Android CPU backend matches binary64 oracle logits and greedy picks" {
++    const t = std.testing;
++    const a = t.allocator;
++    const io = t.io;
++
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    const mem = arena.allocator();
++
++    const text = F.device_fixture.config;
++    var p: F.Problem = .{};
++    var c = try F.config.parse(a, text, &p);
++    defer c.deinit();
++
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = text });
++    try F.reader_fixture.writeDir(tmp.dir, io, mem, &c, false, true, false);
++    const path = try std.fmt.allocPrint(mem, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++
++    var b: F.cpu_storage.Backend = .{ .a = a };
++    const E = F.engine.Engine(F.cpu_gpu.Gpu);
++    const e = try E.open(a, io, path, &b, .{
++        .capacity = 32,
++        .window = 16,
++        .streams = 1,
++        .budget = std.math.maxInt(u64),
++        .lean = false,
++    }, &p, F.cpu_gpu.Loader{});
++    defer {
++        e.close() catch unreachable;
++        t.expectEqual(@as(usize, 0), b.live_buffers) catch unreachable;
++    }
++
++    const doc = try std.json.parseFromSlice(Oracle, mem, F.device_fixture.metal_reference, .{});
++    const slot = try e.lease();
++    defer e.release(slot) catch {};
++
++    const tokens = doc.value.tokens;
++    const out = try mem.alloc(u16, tokens.len * e.c.vocab);
++    const Capture = struct {
++        out: []u16,
++        pub fn encode(cap: @This(), _: *F.cpu_gpu.Gpu, logits: F.cpu_gpu.Tensor, _: []const E.Segment) !void {
++            const bytes = logits.buffer.contents()[logits.offset..][0 .. logits.rows * logits.width * 2];
++            const src: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, bytes));
++            try t.expectEqual(cap.out.len, src.len);
++            @memcpy(cap.out, src);
++        }
++    };
++    try e.forward(&.{.{ .state = &slot.state, .tokens = tokens }}, Capture{ .out = out }, &p);
++    try e.keep(slot, tokens.len);
++
++    // Check greedy picks and tight BF16 closeness against the Metal binary64 reference.
++    var max_abs_err: f32 = 0;
++    for (doc.value.logits, 0..) |row, r| {
++        var best_idx: u32 = 0;
++        var best_val: f32 = -std.math.inf(f32);
++        for (row, 0..) |expected, d| {
++            const got_bits = out[r * e.c.vocab + d];
++            const got_f: f32 = @bitCast(@as(u32, got_bits) << 16);
++            if (got_f > best_val) {
++                best_val = got_f;
++                best_idx = @intCast(d);
++            }
++            const diff = @abs(got_f - @as(f32, @floatCast(expected)));
++            if (diff > max_abs_err) max_abs_err = diff;
++        }
++        try t.expectEqual(doc.value.picks[r], best_idx);
++    }
++    try t.expect(max_abs_err <= 0.05);
++}
++
++test "Qwen4 Android C ABI tf_qwen4_greedy and tf_qwen4_probe_device work end-to-end" {
++    const t = std.testing;
++    const a = t.allocator;
++    const io = t.io;
++
++    var info: app.DeviceInfo = .{};
++    try t.expectEqual(@as(c_int, 0), app.tf_qwen4_probe_device(&info));
++    try t.expect(info.cpu_cores >= 1);
++    try t.expect(info.recommended_cache_mb >= 256);
++
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    const mem = arena.allocator();
++
++    const text = F.device_fixture.config;
++    var p: F.Problem = .{};
++    var c = try F.config.parse(a, text, &p);
++    defer c.deinit();
++
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = text });
++    try F.reader_fixture.writeDir(tmp.dir, io, mem, &c, false, true, false);
++    const dir_z = try std.fmt.allocPrintSentinel(mem, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
++
++    const prompt = [_]u32{ 1, 5, 9 };
++    var out_ids: [4]u32 = @splat(0);
++    var stats: app.Stats = .{};
++    const rc = app.tf_qwen4_greedy(dir_z.ptr, &prompt, prompt.len, &out_ids, out_ids.len, 32, &stats);
++    try t.expectEqual(@as(c_int, 0), rc);
++    try t.expectEqual(@as(u32, 4), stats.generated);
++    for (out_ids) |id| try t.expect(id < c.vocab);
++}
++
++test "Qwen4 Android routed NVFP4 MoE flash-streaming via io_linux matches resident experts" {
++    const t = std.testing;
++    const a = t.allocator;
++    const io = t.io;
++
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    const mem = arena.allocator();
++
++    // Synthetic routed NVFP4 MoE config (hidden=256, 4 routed experts, top_k=2, NVFP4 experts).
++    const routed_cfg =
++        \\{
++        \\  "model_type": "qwen4_moe",
++        \\  "hidden_size": 256,
++        \\  "vocab_size": 32,
++        \\  "num_hidden_layers": 2,
++        \\  "intermediate_size": 64,
++        \\  "max_position_embeddings": 64,
++        \\  "rms_norm_eps": 1e-06,
++        \\  "num_attention_heads": 1,
++        \\  "num_key_value_heads": 1,
++        \\  "head_dim": 256,
++        \\  "linear_num_key_heads": 1,
++        \\  "linear_num_value_heads": 1,
++        \\  "linear_key_head_dim": 128,
++        \\  "linear_value_head_dim": 128,
++        \\  "linear_conv_kernel_dim": 4,
++        \\  "hc_count": 2,
++        \\  "hc_lowrank": 32,
++        \\  "indexer_n_heads": 1,
++        \\  "indexer_kv_heads": 1,
++        \\  "indexer_head_dim": 128,
++        \\  "indexer_budget": 8,
++        \\  "indexer_compress_ratio": 2,
++        \\  "rope_parameters": {
++        \\    "rope_type": "default",
++        \\    "rope_theta": 10000,
++        \\    "partial_rotary_factor": 0.25
++        \\  },
++        \\  "layer_types": ["linear_attention", "indexed_attention"],
++        \\  "ple_layer_ids": [1],
++        \\  "ple_embed_dim": 16,
++        \\  "ple_conv_kernel_size": 4,
++        \\  "ngram_size": 3,
++        \\  "heads_per_ngram": 2,
++        \\  "ngram_vocab_size_base": 17,
++        \\  "make_ngram_vocab_size_divisible_by": 8,
++        \\  "split_ngram_parts": 2,
++        \\  "eos_token_id": 2,
++        \\  "hidden_act": "silu",
++        \\  "attention_bias": false,
++        \\  "output_gate_type": "sigmoid",
++        \\  "num_experts": 4,
++        \\  "num_experts_per_tok": 2,
++        \\  "moe_intermediate_size": 64,
++        \\  "shared_expert_intermediate_size": 64,
++        \\  "quantization_config": {
++        \\    "quant_method": "modelopt",
++        \\    "quant_algo": "MIXED_PRECISION",
++        \\    "quantized_layers": {
++        \\      "model.layers.0.mlp.experts": { "quant_algo": "NVFP4", "group_size": 16 },
++        \\      "model.layers.1.mlp.experts": { "quant_algo": "NVFP4", "group_size": 16 }
++        \\    }
++        \\  }
++        \\}
++    ;
++
++    var p: F.Problem = .{};
++    var c = F.config.parse(a, routed_cfg, &p) catch |err| {
++        std.debug.print("routed config rejected field: {s}\n", .{p.name()});
++        return err;
++    };
++    defer c.deinit();
++    try t.expect(c.routed());
++
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = routed_cfg });
++    try F.reader_fixture.writeDirContiguousExperts(tmp.dir, io, mem, &c, true);
++    const path = try std.fmt.allocPrint(mem, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++
++    const E = F.engine.Engine(F.cpu_gpu.Gpu);
++    const tokens = [_]u32{ 1, 3, 7, 2 };
++
++    // 1. Run with all NVFP4 experts fully resident in RAM.
++    _ = sys.env.setenv("TF_QWEN4_ROUTED", "1", 1);
++    _ = sys.env.unsetenv("TF_QWEN4_EXPERT_CACHE_MB");
++    defer _ = sys.env.unsetenv("TF_QWEN4_EXPERT_CACHE_MB");
++
++    const resident_logits = try mem.alloc(u16, c.vocab);
++    {
++        var b: F.cpu_storage.Backend = .{ .a = a };
++        const e = try E.open(a, io, path, &b, .{ .capacity = 32, .window = 16, .streams = 1, .budget = std.math.maxInt(u64), .lean = true }, &p, F.cpu_gpu.Loader{});
++        defer e.close() catch unreachable;
++        try t.expect(e.weights.expert_cache == null);
++        const slot = try e.lease();
++        defer e.release(slot) catch {};
++        try e.forward(&.{.{ .state = &slot.state, .tokens = &tokens }}, E.NoDraw{}, &p);
++        try e.keep(slot, tokens.len);
++        const src: [*]const u16 = @ptrCast(@alignCast(slot.last.contents()));
++        @memcpy(resident_logits, src[0..c.vocab]);
++    }
++
++    // 2. Run with bounded flash-streamed expert cache via fsr/io_linux (1 MB cap).
++    _ = sys.env.setenv("TF_QWEN4_EXPERT_CACHE_MB", "1", 1);
++    const streamed_logits = try mem.alloc(u16, c.vocab);
++    {
++        var b: F.cpu_storage.Backend = .{ .a = a };
++        const e = try E.open(a, io, path, &b, .{ .capacity = 32, .window = 16, .streams = 1, .budget = std.math.maxInt(u64), .lean = true }, &p, F.cpu_gpu.Loader{});
++        defer e.close() catch unreachable;
++        try t.expect(e.weights.expert_cache != null);
++        const slot = try e.lease();
++        defer e.release(slot) catch {};
++        try e.forward(&.{.{ .state = &slot.state, .tokens = &tokens }}, E.NoDraw{}, &p);
++        try e.keep(slot, tokens.len);
++        const src: [*]const u16 = @ptrCast(@alignCast(slot.last.contents()));
++        @memcpy(streamed_logits, src[0..c.vocab]);
++    }
++
++    try t.expectEqualSlices(u16, resident_logits, streamed_logits);
++}
+diff --git a/zig/qwen4_core_host.zig b/zig/qwen4_core_host.zig
+index f09fc48a..1c4092a6 100644
+--- a/zig/qwen4_core_host.zig
++++ b/zig/qwen4_core_host.zig
+@@ -9,6 +9,7 @@ pub const fsr = struct {
+     pub const arena = @import("src/core/fsr/arena.zig");
+     pub const plan = @import("src/core/fsr/plan.zig");
+     pub const io_macos = @import("src/core/fsr/io_macos.zig");
++    pub const io_linux = @import("src/core/fsr/io_linux.zig");
+ };
+ pub const replay_glue = @import("src/families/flashnext/replay_glue_source.zig").text;
+ pub const api = @import("engine_api");
+diff --git a/zig/src/core/fsr/file.zig b/zig/src/core/fsr/file.zig
+index e1912461..e53675aa 100644
+--- a/zig/src/core/fsr/file.zig
++++ b/zig/src/core/fsr/file.zig
+@@ -1,13 +1,45 @@
+-//! Phase-one Metal cold storage: no mapped payload and mandatory Darwin (macOS, iOS) cache-bypass setup.
++//! Phase-one cold storage: no mapped payload, mandatory Darwin (macOS, iOS) F_NOCACHE setup,
++//! and Linux/Android posix_fadvise(RANDOM + DONTNEED) page-cache eviction (seccomp-safe, no io_uring).
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const platform = @import("sys");
++
++pub const posix_fadv_random: c_int = 1;
++pub const posix_fadv_willneed: c_int = 3;
++pub const posix_fadv_dontneed: c_int = 4;
++
++const LinuxFadvise = struct {
++    extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
++};
++
++pub fn supportedOs() bool {
++    return comptime (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
++}
++
++/// Best-effort eviction of a read range from the Linux/Android page cache so flash-streamed experts
++/// do not inflate RSS or trigger Android's Low Memory Killer.
++pub fn dropPageCache(fd: platform.c.fd_t, offset: u64, len: usize) void {
++    if (comptime builtin.os.tag != .linux) return;
++    if (len == 0 or offset > std.math.maxInt(i64)) return;
++    const clamped: i64 = @intCast(@min(len, @as(usize, @intCast(std.math.maxInt(i64)))));
++    _ = LinuxFadvise.posix_fadvise(fd, @intCast(offset), clamped, posix_fadv_dontneed);
++}
++
++/// Best-effort kernel read-ahead hint on Linux/Android for forecasted expert spans.
++pub fn hintWillNeed(fd: platform.c.fd_t, offset: u64, len: usize) void {
++    if (comptime builtin.os.tag != .linux) return;
++    if (len == 0 or offset > std.math.maxInt(i64)) return;
++    const clamped: i64 = @intCast(@min(len, @as(usize, @intCast(std.math.maxInt(i64)))));
++    _ = LinuxFadvise.posix_fadvise(fd, @intCast(offset), clamped, posix_fadv_willneed);
++}
++
+ pub const File = struct {
+     fd: platform.c.fd_t,
+     size: u64,
++    uncached: bool = true,
+ 
+     pub fn open(path: [:0]const u8) !File {
+-        if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
++        if (comptime !supportedOs()) return error.FsrNeedsMacOS;
+         const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+         if (fd < 0) return error.OpenFailed;
+         errdefer _ = platform.c.close(fd);
+@@ -17,18 +49,25 @@ pub const File = struct {
+     /// `open` without the cache bypass: reads go through the OS file cache (an owner's A/B switch; positional reads
+     /// of any offset and length return the same bytes either way).
+     pub fn openCached(path: [:0]const u8) !File {
+-        if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
++        if (comptime !supportedOs()) return error.FsrNeedsMacOS;
+         const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+         if (fd < 0) return error.OpenFailed;
+         errdefer _ = platform.c.close(fd);
+-        return .{ .fd = fd, .size = try sizeOf(fd) };
++        return .{ .fd = fd, .size = try sizeOf(fd), .uncached = false };
+     }
+ 
+     /// The checkpoint owner closes borrowed descriptors only after every arena reader has joined.
+     pub fn borrow(fd: platform.c.fd_t) !File {
+-        if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
+-        try bypass(platform.c, fd);
+-        return .{ .fd = fd, .size = try sizeOf(fd) };
++        if (comptime !supportedOs()) return error.FsrNeedsMacOS;
++        if (comptime builtin.os.tag.isDarwin()) {
++            try bypass(platform.c, fd);
++        } else {
++            // On Linux/Android, O_DIRECT requires block-aligned offsets/buffers which safetensors
++            // expert spans do not guarantee. Disable kernel sequential readahead with RANDOM and
++            // drop each streamed span after pread with DONTNEED.
++            _ = LinuxFadvise.posix_fadvise(fd, 0, 0, posix_fadv_random);
++        }
++        return .{ .fd = fd, .size = try sizeOf(fd), .uncached = true };
+     }
+ 
+     pub fn close(f: File) void {
+@@ -53,13 +92,19 @@ pub const File = struct {
+         if (offset > std.math.maxInt(i64)) return error.InvalidTensorSpan;
+         while (true) {
+             const n = platform.c.pread(f.fd, out.ptr, out.len, @intCast(offset));
+-            if (n >= 0) return @intCast(n);
++            if (n >= 0) {
++                const count: usize = @intCast(n);
++                if (comptime builtin.os.tag == .linux) {
++                    if (f.uncached and count > 0) dropPageCache(f.fd, offset, count);
++                }
++                return count;
++            }
+             if (platform.c._errno().* != @backingInt(platform.posix.E.INTR)) return error.ReadFailed;
+         }
+     }
+ };
+ 
+-/// Refuse if the kernel cannot enable bypass. Readahead hints are not a cache-bypass substitute.
++/// Refuse if the kernel cannot enable bypass. Readahead hints are not a cache-bypass substitute on Darwin.
+ pub fn bypass(comptime C: type, fd: C.fd_t) !void {
+     if (comptime !builtin.os.tag.isDarwin()) return error.FsrNeedsMacOS;
+     return requireCacheBypass(C, fd);
+@@ -91,7 +136,7 @@ test "FSR cache bypass is mandatory, with the exact F_NOCACHE command" {
+ }
+ 
+ test "FSR real uncached fixture reads exact bytes and refuses a file truncated after open" {
+-    if (builtin.os.tag != .macos) return error.SkipZigTest;
++    if (comptime !supportedOs()) return error.SkipZigTest;
+     const a = std.testing.allocator;
+     const io = std.testing.io;
+     var tmp = std.testing.tmpDir(.{});
+@@ -103,6 +148,7 @@ test "FSR real uncached fixture reads exact bytes and refuses a file truncated a
+     defer a.free(z);
+     const file = try File.open(z);
+     defer file.close();
++    try std.testing.expect(file.uncached);
+     var bytes: [6]u8 = undefined;
+     const r = @import("reader.zig");
+     try r.read(file, .{ .file = 0, .offset = 7, .length = bytes.len }, &bytes);
+@@ -110,3 +156,4 @@ test "FSR real uncached fixture reads exact bytes and refuses a file truncated a
+     try tmp.dir.writeFile(io, .{ .sub_path = "weights", .data = "short" });
+     try std.testing.expectError(error.CheckpointChanged, r.read(file, .{ .file = 0, .offset = 0, .length = bytes.len }, &bytes));
+ }
++
+diff --git a/zig/src/core/fsr/io_linux.zig b/zig/src/core/fsr/io_linux.zig
+new file mode 100644
+index 00000000..93b663a3
+--- /dev/null
++++ b/zig/src/core/fsr/io_linux.zig
+@@ -0,0 +1,129 @@
++//! Linux & Android flash-streaming positional reader: bounded pread thread pool plus posix_fadvise
++//! page-cache eviction (no io_uring, which Android app seccomp sandboxes block).
++//! Every submitted read drains before return, matching io_macos.zig's contract.
++const std = @import("std");
++const builtin = @import("builtin");
++const reader = @import("reader.zig");
++const fsr_file = @import("file.zig");
++
++pub const default_workers: usize = 8;
++
++pub fn readMany(files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
++    if (comptime builtin.os.tag != .linux) return error.FsrNeedsLinux;
++    return groupOf(reader.width, files, requests, stats);
++}
++
++/// readMany with up to `max` reads in one batch (deep queue for whole-expert reads).
++pub fn readManyWide(comptime max: usize, files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
++    if (comptime builtin.os.tag != .linux) return error.FsrNeedsLinux;
++    return groupOf(max, files, requests, stats);
++}
++
++fn validateAll(comptime max: usize, files: anytype, requests: []const reader.Request) !void {
++    if (requests.len > max) return error.InvalidExpertComponents;
++    for (requests) |request| {
++        if (request.span.file >= files.len) return error.NoFile;
++        if (request.span.length != request.destination.len or request.span.offset > std.math.maxInt(i64))
++            return error.InvalidTensorSpan;
++    }
++}
++
++fn readOne(files: anytype, request: reader.Request, calls: *u64, bytes: *u64) !void {
++    var at: usize = 0;
++    const dst = request.destination;
++    while (at < dst.len) {
++        const n = try files[request.span.file].readAt(0, dst[at..], request.span.offset + at);
++        calls.* += 1;
++        if (n == 0) return error.ShortRead;
++        if (n > dst.len - at) return error.InvalidReadCount;
++        bytes.* += n;
++        at += n;
++    }
++}
++
++/// Execute a validated batch of positional reads across bounded worker threads, draining every
++/// worker before returning even if an earlier read failed.
++pub fn groupOf(comptime max: usize, files: anytype, requests: []const reader.Request, stats: *reader.Stats) !void {
++    try validateAll(max, files, requests);
++    if (requests.len == 0) return;
++
++    // Fast path for a single read: avoid spawning worker threads.
++    if (requests.len == 1) {
++        var calls: u64 = 0;
++        var bytes: u64 = 0;
++        defer {
++            stats.calls += calls;
++            stats.bytes += bytes;
++        }
++        try readOne(files, requests[0], &calls, &bytes);
++        return;
++    }
++
++    const FilesT = @TypeOf(files);
++    const worker_count = @min(requests.len, default_workers);
++    const WorkerCtx = struct {
++        files: FilesT,
++        requests: []const reader.Request,
++        next: std.atomic.Value(usize),
++        total_calls: std.atomic.Value(u64),
++        total_bytes: std.atomic.Value(u64),
++        first_err: std.atomic.Value(u16),
++        err_lock: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++        saved_err: ?anyerror = null,
++
++        fn recordError(self: *@This(), err: anyerror) void {
++            _ = std.c.pthread_mutex_lock(&self.err_lock);
++            defer _ = std.c.pthread_mutex_unlock(&self.err_lock);
++            if (self.saved_err == null) self.saved_err = err;
++            self.first_err.store(1, .release);
++        }
++
++        fn run(self: *@This()) void {
++            var local_calls: u64 = 0;
++            var local_bytes: u64 = 0;
++            while (true) {
++                const idx = self.next.fetchAdd(1, .acq_rel);
++                if (idx >= self.requests.len) break;
++                readOne(self.files, self.requests[idx], &local_calls, &local_bytes) catch |err| {
++                    self.recordError(err);
++                };
++            }
++            _ = self.total_calls.fetchAdd(local_calls, .acq_rel);
++            _ = self.total_bytes.fetchAdd(local_bytes, .acq_rel);
++        }
++    };
++
++    var ctx: WorkerCtx = .{
++        .files = files,
++        .requests = requests,
++        .next = .init(0),
++        .total_calls = .init(0),
++        .total_bytes = .init(0),
++        .first_err = .init(0),
++    };
++
++    var handles: [default_workers]std.Thread = undefined;
++    var spawned: usize = 0;
++    // Caller participates as worker 0; spawn up to worker_count - 1 helper threads.
++    for (1..worker_count) |_| {
++        const thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, WorkerCtx.run, .{&ctx}) catch break;
++        handles[spawned] = thread;
++        spawned += 1;
++    }
++
++    ctx.run();
++    for (handles[0..spawned]) |t| t.join();
++
++    stats.calls += ctx.total_calls.load(.acquire);
++    stats.bytes += ctx.total_bytes.load(.acquire);
++    if (ctx.saved_err) |err| return err;
++}
++
++/// Hint to the Linux/Android kernel that a batch of forecasted spans will be needed soon.
++pub fn prefetchBatch(files: []const fsr_file.File, requests: []const reader.Request) void {
++    if (comptime builtin.os.tag != .linux) return;
++    for (requests) |request| {
++        if (request.span.file >= files.len) continue;
++        fsr_file.hintWillNeed(files[request.span.file].fd, request.span.offset, request.span.length);
++    }
++}
+diff --git a/zig/src/core/fsr/io_linux_test.zig b/zig/src/core/fsr/io_linux_test.zig
+new file mode 100644
+index 00000000..f1ea3691
+--- /dev/null
++++ b/zig/src/core/fsr/io_linux_test.zig
+@@ -0,0 +1,88 @@
++const std = @import("std");
++const builtin = @import("builtin");
++const io_linux = @import("io_linux.zig");
++const fsr_file = @import("file.zig");
++const reader = @import("reader.zig");
++
++const MockFile = struct {
++    data: []const u8,
++    max_chunk: usize = std.math.maxInt(usize),
++    fail_at: ?u64 = null,
++
++    pub fn readAt(self: MockFile, _: usize, out: []u8, offset: u64) !usize {
++        if (self.fail_at) |bad| if (offset == bad) return error.ReadFailed;
++        if (offset >= self.data.len) return 0;
++        const avail = self.data.len - @as(usize, @intCast(offset));
++        const n = @min(@min(out.len, avail), self.max_chunk);
++        @memcpy(out[0..n], self.data[@intCast(offset)..][0..n]);
++        return n;
++    }
++};
++
++test "FSR Linux IO validates the entire group before starting any read" {
++    var dst: [2][4]u8 = undefined;
++    var reqs = [_]reader.Request{
++        .{ .span = .{ .file = 0, .offset = 0, .length = 4 }, .destination = &dst[0] },
++        .{ .span = .{ .file = 1, .offset = 0, .length = 4 }, .destination = &dst[1] },
++    };
++    const files = [_]MockFile{.{ .data = "abcdefgh" }};
++    var stats: reader.Stats = .{};
++    try std.testing.expectError(error.NoFile, io_linux.groupOf(9, @as([]const MockFile, &files), &reqs, &stats));
++    try std.testing.expectEqual(@as(u64, 0), stats.calls);
++    reqs[1].span.file = 0;
++    reqs[1].span.length = 3;
++    try std.testing.expectError(error.InvalidTensorSpan, io_linux.groupOf(9, @as([]const MockFile, &files), &reqs, &stats));
++    try std.testing.expectError(error.InvalidExpertComponents, io_linux.groupOf(1, @as([]const MockFile, &files), &reqs, &stats));
++}
++
++test "FSR Linux IO handles parallel reads, short-read retries, and error propagation" {
++    const payload = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01";
++    const files = [_]MockFile{.{ .data = payload, .max_chunk = 2 }};
++    var dst: [16][4]u8 = undefined;
++    var reqs: [16]reader.Request = undefined;
++    for (&reqs, &dst, 0..) |*r, *buf, i| {
++        r.* = .{ .span = .{ .file = 0, .offset = i * 4, .length = 4 }, .destination = buf };
++    }
++    var stats: reader.Stats = .{};
++    try io_linux.groupOf(64, @as([]const MockFile, &files), &reqs, &stats);
++    try std.testing.expectEqual(@as(u64, 64), stats.bytes);
++    try std.testing.expectEqual(@as(u64, 32), stats.calls);
++    for (dst, 0..) |buf, i| try std.testing.expectEqualStrings(payload[i * 4 ..][0..4], &buf);
++
++    const failing = [_]MockFile{.{ .data = payload, .fail_at = 12 }};
++    var fail_stats: reader.Stats = .{};
++    try std.testing.expectError(error.ReadFailed, io_linux.groupOf(64, @as([]const MockFile, &failing), &reqs, &fail_stats));
++}
++
++test "FSR Linux IO reads real files via pread + posix_fadvise" {
++    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++
++    var data: [4096]u8 = undefined;
++    for (&data, 0..) |*b, i| b.* = @truncate((i * 37 + 11) & 0xff);
++    try tmp.dir.writeFile(io, .{ .sub_path = "shard0.safetensors", .data = &data });
++    const path = try tmp.dir.realPathFileAlloc(io, "shard0.safetensors", a);
++    defer a.free(path);
++    const z = try std.fmt.allocPrintSentinel(a, "{s}", .{path}, 0);
++    defer a.free(z);
++
++    const f = try fsr_file.File.open(z);
++    defer f.close();
++    const files = [_]fsr_file.File{f};
++
++    var out: [32][64]u8 = undefined;
++    var reqs: [32]reader.Request = undefined;
++    for (&reqs, &out, 0..) |*r, *buf, i| {
++        const off = i * 128;
++        r.* = .{ .span = .{ .file = 0, .offset = off, .length = 64 }, .destination = buf };
++    }
++    var stats: reader.Stats = .{};
++    try io_linux.readManyWide(64, @as([]const fsr_file.File, &files), &reqs, &stats);
++    try std.testing.expectEqual(@as(u64, 32 * 64), stats.bytes);
++    for (out, 0..) |buf, i| {
++        try std.testing.expectEqualSlices(u8, data[i * 128 ..][0..64], &buf);
++    }
++}
+diff --git a/zig/src/core/fsr/tests.zig b/zig/src/core/fsr/tests.zig
+index 19900871..08d51387 100644
+--- a/zig/src/core/fsr/tests.zig
++++ b/zig/src/core/fsr/tests.zig
+@@ -4,6 +4,7 @@ test {
+     _ = @import("arena_test.zig");
+     _ = @import("batch_reader_test.zig");
+     _ = @import("io_macos_test.zig");
++    _ = @import("io_linux_test.zig");
+     _ = @import("file.zig");
+     _ = @import("rows.zig");
+     _ = @import("plan.zig");
+diff --git a/zig/src/families/qwen4/android_vulkan.zig b/zig/src/families/qwen4/android_vulkan.zig
+new file mode 100644
+index 00000000..104bdc1a
+--- /dev/null
++++ b/zig/src/families/qwen4/android_vulkan.zig
+@@ -0,0 +1,336 @@
++//! Runtime Vulkan capability & Linux/Android memory probe (no compile-time Vulkan SDK dependency).
++//! Loads libvulkan.so (Android) or libvulkan.so.1 (Linux) via dlopen, inspects the primary GPU
++//! (e.g. Qualcomm Adreno / ARM Mali / Samsung Xclipse), reads /proc/meminfo & /proc/self/status,
++//! and selects the Android expert-cache tier (8 GB / 12 GB / 16 GB+) per issue #6714.
++const std = @import("std");
++const builtin = @import("builtin");
++
++pub const DeviceInfo = extern struct {
++    total_ram_bytes: u64 = 0,
++    available_ram_bytes: u64 = 0,
++    rss_bytes: u64 = 0,
++    peak_rss_bytes: u64 = 0,
++    cpu_cores: u32 = 1,
++    budget_tier_gb: u32 = 8,
++    recommended_cache_mb: u32 = 1536,
++    vulkan_available: u32 = 0,
++    vulkan_api_major: u32 = 0,
++    vulkan_api_minor: u32 = 0,
++    vulkan_vendor_id: u32 = 0,
++    vulkan_device_type: u32 = 0,
++    vulkan_device_local_bytes: u64 = 0,
++    vulkan_subgroup_size: u32 = 0,
++    vulkan_fp16: u32 = 0,
++    vulkan_storage_16bit: u32 = 0,
++    vulkan_device_name: [128]u8 = @splat(0),
++    active_backend: [32]u8 = @splat(0),
++};
++
++pub const MemorySnapshot = struct {
++    rss_bytes: u64 = 0,
++    peak_rss_bytes: u64 = 0,
++    total_ram_bytes: u64 = 0,
++    available_ram_bytes: u64 = 0,
++};
++
++fn copyStr(dst: []u8, src: []const u8) void {
++    @memset(dst, 0);
++    if (dst.len <= 1) return;
++    const n = @min(src.len, dst.len - 1);
++    @memcpy(dst[0..n], src[0..n]);
++}
++
++/// Parse a `Key: 12345 kB` line from /proc/meminfo or /proc/self/status into bytes.
++fn parseProcKb(content: []const u8, key: []const u8) u64 {
++    var lines = std.mem.splitScalar(u8, content, '\n');
++    while (lines.next()) |line| {
++        if (!std.mem.startsWith(u8, line, key)) continue;
++        var rest = std.mem.trim(u8, line[key.len..], " \t");
++        var end: usize = 0;
++        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
++        if (end == 0) continue;
++        const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
++        return kb * 1024;
++    }
++    return 0;
++}
++
++fn readProcFile(path: [:0]const u8, buf: []u8) []const u8 {
++    if (comptime builtin.os.tag != .linux) return "";
++    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
++    if (fd < 0) return "";
++    defer _ = std.c.close(fd);
++    var total: usize = 0;
++    while (total < buf.len) {
++        const n = std.c.read(fd, buf.ptr + total, buf.len - total);
++        if (n <= 0) break;
++        total += @intCast(n);
++    }
++    return buf[0..total];
++}
++
++pub fn readMemory() MemorySnapshot {
++    var out: MemorySnapshot = .{};
++    if (comptime builtin.os.tag != .linux) return out;
++    var buf: [8192]u8 = undefined;
++    const meminfo = readProcFile("/proc/meminfo", &buf);
++    out.total_ram_bytes = parseProcKb(meminfo, "MemTotal:");
++    out.available_ram_bytes = parseProcKb(meminfo, "MemAvailable:");
++
++    const status = readProcFile("/proc/self/status", &buf);
++    out.rss_bytes = parseProcKb(status, "VmRSS:");
++    out.peak_rss_bytes = parseProcKb(status, "VmHWM:");
++    if (out.peak_rss_bytes < out.rss_bytes) out.peak_rss_bytes = out.rss_bytes;
++    return out;
++}
++
++/// Select Android budget tier (6 / 8 / 12 / 16 GB) and recommended expert cache MB from total & available RAM.
++pub fn recommendTier(total_ram_bytes: u64, available_ram_bytes: u64) struct { tier_gb: u32, cache_mb: u32 } {
++    const gib: u64 = 1024 * 1024 * 1024;
++    const total_gb = (total_ram_bytes + gib / 2) / gib;
++    const avail_mb: u64 = available_ram_bytes / (1024 * 1024);
++
++    var tier: u32 = 8;
++    var want: u32 = 1536;
++    if (total_gb >= 15) {
++        tier = 16;
++        want = 3072;
++    } else if (total_gb >= 11) {
++        tier = 12;
++        want = 2048;
++    } else if (total_gb >= 7) {
++        tier = 8;
++        want = 1536;
++    } else {
++        tier = 6;
++        want = 512;
++    }
++
++    // Clamp to leave ~2900 MB headroom for resident Q8 shared weights + KV/scratch + Android OS.
++    if (avail_mb > 0) {
++        const headroom: u64 = 2900;
++        const safe_mb: u32 = if (avail_mb > headroom + 256)
++            @intCast(@min(want, ((avail_mb - headroom) / 64) * 64))
++        else
++            256;
++        want = @max(@as(u32, 256), safe_mb);
++    }
++    return .{ .tier_gb = tier, .cache_mb = want };
++}
++
++// Minimal Vulkan 1.1 C ABI structs for runtime dlopen probing (no headers required).
++const VkResult = i32;
++const VkInstance = ?*anyopaque;
++const VkPhysicalDevice = ?*anyopaque;
++
++const VkApplicationInfo = extern struct {
++    sType: u32 = 0, // VK_STRUCTURE_TYPE_APPLICATION_INFO
++    pNext: ?*const anyopaque = null,
++    pApplicationName: ?[*:0]const u8 = "TensorFold",
++    applicationVersion: u32 = 1,
++    pEngineName: ?[*:0]const u8 = "TensorFold",
++    engineVersion: u32 = 1,
++    apiVersion: u32 = (1 << 22) | (1 << 12), // Vulkan 1.1
++};
++
++const VkInstanceCreateInfo = extern struct {
++    sType: u32 = 1, // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
++    pNext: ?*const anyopaque = null,
++    flags: u32 = 0,
++    pApplicationInfo: ?*const VkApplicationInfo = null,
++    enabledLayerCount: u32 = 0,
++    ppEnabledLayerNames: ?[*]const [*:0]const u8 = null,
++    enabledExtensionCount: u32 = 0,
++    ppEnabledExtensionNames: ?[*]const [*:0]const u8 = null,
++};
++
++const VkPhysicalDeviceProperties = extern struct {
++    apiVersion: u32,
++    driverVersion: u32,
++    vendorID: u32,
++    deviceID: u32,
++    deviceType: u32,
++    deviceName: [256]u8,
++    pipelineCacheUUID: [16]u8,
++    limits_and_sparse: [544]u8, // padded generously >= sizeof(VkPhysicalDeviceLimits + SparseProperties)
++};
++
++const VkMemoryType = extern struct { propertyFlags: u32, heapIndex: u32 };
++const VkMemoryHeap = extern struct { size: u64, flags: u32, _pad: u32 = 0 };
++const VkPhysicalDeviceMemoryProperties = extern struct {
++    memoryTypeCount: u32,
++    memoryTypes: [32]VkMemoryType,
++    memoryHeapCount: u32,
++    _pad: u32 = 0,
++    memoryHeaps: [16]VkMemoryHeap,
++};
++
++const VkPhysicalDeviceSubgroupProperties = extern struct {
++    sType: u32 = 1000094000, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
++    pNext: ?*anyopaque = null,
++    subgroupSize: u32 = 0,
++    supportedStages: u32 = 0,
++    supportedOperations: u32 = 0,
++    quadOperationsInAllStages: u32 = 0,
++};
++
++const VkPhysicalDeviceProperties2 = extern struct {
++    sType: u32 = 1000059001, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
++    pNext: ?*anyopaque = null,
++    properties: VkPhysicalDeviceProperties = undefined,
++};
++
++const VkPhysicalDeviceShaderFloat16Int8Features = extern struct {
++    sType: u32 = 1000082000, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES
++    pNext: ?*anyopaque = null,
++    shaderFloat16: u32 = 0,
++    shaderInt8: u32 = 0,
++};
++
++const VkPhysicalDevice16BitStorageFeatures = extern struct {
++    sType: u32 = 1000083000, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES
++    pNext: ?*anyopaque = null,
++    storageBuffer16BitAccess: u32 = 0,
++    uniformAndStorageBuffer16BitAccess: u32 = 0,
++    storagePushConstant16: u32 = 0,
++    storageInputOutput16: u32 = 0,
++};
++
++const VkPhysicalDeviceFeatures2 = extern struct {
++    sType: u32 = 1000059000, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
++    pNext: ?*anyopaque = null,
++    features: [55]u32 = @splat(0),
++};
++
++const PfnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(.c) VkResult;
++const PfnDestroyInstance = *const fn (VkInstance, ?*const anyopaque) callconv(.c) void;
++const PfnEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) VkResult;
++const PfnGetPhysicalDeviceProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(.c) void;
++const PfnGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.c) void;
++const PfnGetPhysicalDeviceProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
++const PfnGetPhysicalDeviceFeatures2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(.c) void;
++
++fn probeVulkan(info: *DeviceInfo) void {
++    if (comptime builtin.os.tag != .linux) return;
++    const candidates = [_][]const u8{ "libvulkan.so", "libvulkan.so.1" };
++    var lib: ?std.DynLib = null;
++    for (candidates) |name| {
++        lib = std.DynLib.open(name) catch null;
++        if (lib != null) break;
++    }
++    var dyn = lib orelse return;
++    defer dyn.close();
++
++    const vkCreateInstance = dyn.lookup(PfnCreateInstance, "vkCreateInstance") orelse return;
++    const vkDestroyInstance = dyn.lookup(PfnDestroyInstance, "vkDestroyInstance") orelse return;
++    const vkEnumeratePhysicalDevices = dyn.lookup(PfnEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices") orelse return;
++    const vkGetPhysicalDeviceProperties = dyn.lookup(PfnGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties") orelse return;
++    const vkGetPhysicalDeviceMemoryProperties = dyn.lookup(PfnGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties") orelse return;
++
++    const app_info: VkApplicationInfo = .{};
++    const create_info: VkInstanceCreateInfo = .{ .pApplicationInfo = &app_info };
++    var instance: VkInstance = null;
++    if (vkCreateInstance(&create_info, null, &instance) != 0 or instance == null) return;
++    defer vkDestroyInstance(instance, null);
++
++    var count: u32 = 0;
++    if (vkEnumeratePhysicalDevices(instance, &count, null) != 0 or count == 0) return;
++    var devices: [8]VkPhysicalDevice = @splat(null);
++    var take: u32 = @min(count, @as(u32, devices.len));
++    if (vkEnumeratePhysicalDevices(instance, &take, &devices) != 0 or take == 0) return;
++
++    // Prefer discrete (2) or integrated (1) GPU over virtual/CPU (3/4).
++    var best_idx: usize = 0;
++    var best_rank: u32 = 0;
++    for (0..take) |i| {
++        var props: VkPhysicalDeviceProperties = std.mem.zeroes(VkPhysicalDeviceProperties);
++        vkGetPhysicalDeviceProperties(devices[i], &props);
++        const rank: u32 = switch (props.deviceType) {
++            2 => 4, // discrete
++            1 => 3, // integrated (mobile SoCs like Adreno/Mali)
++            3 => 2, // virtual
++            4 => 1, // cpu (lavapipe/swiftshader)
++            else => 0,
++        };
++        if (rank > best_rank) {
++            best_rank = rank;
++            best_idx = i;
++        }
++    }
++
++    const dev = devices[best_idx];
++    var props: VkPhysicalDeviceProperties = std.mem.zeroes(VkPhysicalDeviceProperties);
++    vkGetPhysicalDeviceProperties(dev, &props);
++    var mem: VkPhysicalDeviceMemoryProperties = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
++    vkGetPhysicalDeviceMemoryProperties(dev, &mem);
++
++    info.vulkan_available = 1;
++    info.vulkan_api_major = (props.apiVersion >> 22) & 0x7f;
++    info.vulkan_api_minor = (props.apiVersion >> 12) & 0x3ff;
++    info.vulkan_vendor_id = props.vendorID;
++    info.vulkan_device_type = props.deviceType;
++
++    const name_len = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
++    copyStr(&info.vulkan_device_name, props.deviceName[0..name_len]);
++
++    var local_bytes: u64 = 0;
++    const heap_count = @min(mem.memoryHeapCount, @as(u32, 16));
++    for (0..heap_count) |i| {
++        if ((mem.memoryHeaps[i].flags & 1) != 0) { // VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
++            local_bytes += mem.memoryHeaps[i].size;
++        }
++    }
++    info.vulkan_device_local_bytes = local_bytes;
++
++    // Query Vulkan 1.1 subgroup size & 16-bit compute features when available.
++    if (info.vulkan_api_major > 1 or (info.vulkan_api_major == 1 and info.vulkan_api_minor >= 1)) {
++        if (dyn.lookup(PfnGetPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2")) |getProps2| {
++            var subgroup: VkPhysicalDeviceSubgroupProperties = .{};
++            var props2: VkPhysicalDeviceProperties2 = .{ .pNext = &subgroup };
++            getProps2(dev, &props2);
++            info.vulkan_subgroup_size = subgroup.subgroupSize;
++        }
++        if (dyn.lookup(PfnGetPhysicalDeviceFeatures2, "vkGetPhysicalDeviceFeatures2")) |getFeat2| {
++            var s16: VkPhysicalDevice16BitStorageFeatures = .{};
++            var fp16_feat: VkPhysicalDeviceShaderFloat16Int8Features = .{ .pNext = &s16 };
++            var feat2: VkPhysicalDeviceFeatures2 = .{ .pNext = &fp16_feat };
++            getFeat2(dev, &feat2);
++            info.vulkan_fp16 = fp16_feat.shaderFloat16;
++            info.vulkan_storage_16bit = s16.storageBuffer16BitAccess;
++        }
++    }
++}
++
++pub fn probe() DeviceInfo {
++    var info: DeviceInfo = .{};
++    const mem = readMemory();
++    info.total_ram_bytes = mem.total_ram_bytes;
++    info.available_ram_bytes = mem.available_ram_bytes;
++    info.rss_bytes = mem.rss_bytes;
++    info.peak_rss_bytes = mem.peak_rss_bytes;
++    info.cpu_cores = @intCast(@max(@as(usize, 1), std.Thread.getCpuCount() catch 1));
++    const tier = recommendTier(mem.total_ram_bytes, mem.available_ram_bytes);
++    info.budget_tier_gb = tier.tier_gb;
++    info.recommended_cache_mb = tier.cache_mb;
++    probeVulkan(&info);
++    copyStr(&info.active_backend, "cpu-fsr");
++    return info;
++}
++
++test "Android probe reads Linux memory and computes budget tiers cleanly" {
++    const info = probe();
++    try std.testing.expect(info.cpu_cores >= 1);
++    if (comptime builtin.os.tag == .linux) {
++        try std.testing.expect(info.total_ram_bytes > 0);
++        try std.testing.expect(info.rss_bytes > 0);
++    }
++    const t8 = recommendTier(8 * 1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024);
++    try std.testing.expectEqual(@as(u32, 8), t8.tier_gb);
++    try std.testing.expectEqual(@as(u32, 1536), t8.cache_mb);
++    const t12 = recommendTier(12 * 1024 * 1024 * 1024, 7 * 1024 * 1024 * 1024);
++    try std.testing.expectEqual(@as(u32, 12), t12.tier_gb);
++    try std.testing.expectEqual(@as(u32, 2048), t12.cache_mb);
++    const t16 = recommendTier(16 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024);
++    try std.testing.expectEqual(@as(u32, 16), t16.tier_gb);
++    try std.testing.expectEqual(@as(u32, 3072), t16.cache_mb);
++}
+diff --git a/zig/src/families/qwen4/cpu_gpu.zig b/zig/src/families/qwen4/cpu_gpu.zig
+new file mode 100644
+index 00000000..b8a1f5d9
+--- /dev/null
++++ b/zig/src/families/qwen4/cpu_gpu.zig
+@@ -0,0 +1,1057 @@
++//! Multi-threaded CPU Qwen4 backend for Android (aarch64-linux-android) and Linux hosts.
++//! Implements the complete Engine(G) / Ops(G) forward contract:
++//!   - All weight-only projection formats: BF16, MLX4, MLX8 (TF_QWEN4_RESIDENT_Q8), FP8, NVFP4
++//!   - HyperConnection norm / activation / mix / writeback
++//!   - GDN linear attention (recurrent + lean mode)
++//!   - QSA sparse indexed attention (arbitrary heads/kv_heads/head_dim/index_budget + RoPE + output gate)
++//!   - Per-Layer Embedding (PLE) n-gram convolution + gating + norm
++//!   - Routed NVFP4 MoE with slot_map indirection over flash-streamed expert_cache (fsr/io_linux)
++const std = @import("std");
++const cfg = @import("config.zig");
++const core = @import("core");
++const CpuStorage = @import("cpu_storage.zig").Backend;
++
++pub const Storage = CpuStorage;
++pub const Model = @import("model.zig").Model(Storage);
++pub const Scratch = @import("arena.zig").Arena(Storage);
++pub const Tensor = Scratch.Tensor;
++
++const unmapped_slot: u32 = 0xffff_ffff;
++
++const fp4_lut = [16]f32{
++    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
++    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
++};
++
++inline fn bfToF32(bits: u16) f32 {
++    return @bitCast(@as(u32, bits) << 16);
++}
++
++inline fn f32ToBf(x: f32) u16 {
++    const bits: u32 = @bitCast(x);
++    if ((bits & 0x7fff_ffff) > 0x7f80_0000) return @truncate((bits >> 16) | 0x40);
++    return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
++}
++
++inline fn bfRound(x: f32) f32 {
++    return bfToF32(f32ToBf(x));
++}
++
++inline fn halfToF32(bits: u16) f32 {
++    const sign: u32 = @as(u32, bits & 0x8000) << 16;
++    const exp: u32 = (bits >> 10) & 31;
++    const mant: u32 = bits & 1023;
++    if (exp == 31) return @bitCast(sign | 0x7f80_0000 | (if (mant != 0) @as(u32, 0x40_0000) else 0));
++    if (exp == 0) {
++        const v = @as(f32, @floatFromInt(mant)) * (1.0 / 16777216.0); // 2^-24
++        return if ((bits & 0x8000) != 0) -v else v;
++    }
++    const f_exp: u32 = (exp + 112) << 23;
++    const f_mant: u32 = mant << 13;
++    return @bitCast(sign | f_exp | f_mant);
++}
++
++inline fn fp8E4M3ToF32(code: u8) f32 {
++    const c: u32 = code;
++    const e: u32 = (c >> 3) & 15;
++    const m: u32 = c & 7;
++    if (e == 15 and m == 7) return @bitCast(@as(u32, 0x7fc0_0000));
++    const sign: u32 = (c & 128) << 24;
++    if (e == 0) {
++        const v: f32 = @as(f32, @floatFromInt(m)) * (1.0 / 512.0);
++        return @bitCast(@as(u32, @bitCast(v)) | sign);
++    }
++    return @bitCast(sign | ((e + 120) << 23) | (m << 20));
++}
++
++inline fn sigmoid(x: f32) f32 {
++    return if (x >= 0) 1.0 / (1.0 + @exp(-x)) else blk: {
++        const e = @exp(x);
++        break :blk e / (1.0 + e);
++    };
++}
++
++inline fn silu(x: f32) f32 {
++    return x * sigmoid(x);
++}
++
++inline fn readU16Le(bytes: [*]const u8, i: usize) u16 {
++    return @as(u16, bytes[2 * i]) | (@as(u16, bytes[2 * i + 1]) << 8);
++}
++
++inline fn readF32Le(bytes: [*]const u8, i: usize) f32 {
++    const bits: u32 = @as(u32, bytes[4 * i]) |
++        (@as(u32, bytes[4 * i + 1]) << 8) |
++        (@as(u32, bytes[4 * i + 2]) << 16) |
++        (@as(u32, bytes[4 * i + 3]) << 24);
++    return @bitCast(bits);
++}
++
++inline fn readMeta(bytes: [*]const u8, i: usize, kind: core.weight_only.Scale) f32 {
++    return switch (kind) {
++        .bf16 => bfToF32(readU16Le(bytes, i)),
++        .f16 => halfToF32(readU16Le(bytes, i)),
++        .f32 => readF32Le(bytes, i),
++    };
++}
++
++fn bf16Slice(t: Tensor) []u16 {
++    std.debug.assert(t.kind == .bf16);
++    const bytes = t.buffer.contents()[t.offset..][0 .. t.rows * t.width * 2];
++    return @alignCast(std.mem.bytesAsSlice(u16, bytes));
++}
++
++fn f32Slice(t: Tensor) []f32 {
++    std.debug.assert(t.kind == .f32);
++    const bytes = t.buffer.contents()[t.offset..][0 .. t.rows * t.width * 4];
++    return @alignCast(std.mem.bytesAsSlice(f32, bytes));
++}
++
++fn u32Slice(t: Tensor) []u32 {
++    const bytes = t.buffer.contents()[t.offset..][0 .. t.rows * t.width * 4];
++    return @alignCast(std.mem.bytesAsSlice(u32, bytes));
++}
++
++fn bf16Row(t: Tensor, r: usize) []u16 {
++    return bf16Slice(t)[r * t.width ..][0..t.width];
++}
++
++fn f32Buf(b: Storage.Buffer) []f32 {
++    return @alignCast(std.mem.bytesAsSlice(f32, b.contents()[0..b.length()]));
++}
++
++fn stateView(comptime T: type, v: anytype) []T {
++    return @alignCast(std.mem.bytesAsSlice(T, v.buffer.contents()[v.offset..][0..v.len]));
++}
++
++fn cpuThreadsFromEnv() usize {
++    if (std.c.getenv("TF_QWEN4_CPU_THREADS")) |raw| {
++        const parsed = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
++        if (parsed >= 1) return @min(parsed, 32);
++    }
++    const cores = std.Thread.getCpuCount() catch 4;
++    return @max(@as(usize, 1), @min(cores, 8));
++}
++
++/// Lightweight persistent pthread pool for parallelizing output columns in GEMV/GEMM and MoE experts.
++const ComputePool = struct {
++    const Fn = *const fn (ctx: *const anyopaque, start: usize, end: usize) void;
++
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    wake: std.c.pthread_cond_t = .{},
++    done: std.c.pthread_cond_t = .{},
++    threads: []std.Thread = &.{},
++    a: std.mem.Allocator,
++    stop: bool = false,
++    gen: u64 = 0,
++    active_workers: usize = 0,
++    job_fn: ?Fn = null,
++    job_ctx: ?*const anyopaque = null,
++    job_total: usize = 0,
++    job_chunks: usize = 0,
++
++    fn create(a: std.mem.Allocator, count: usize) !*ComputePool {
++        const p = try a.create(ComputePool);
++        errdefer a.destroy(p);
++        p.* = .{ .a = a };
++        if (count <= 1) return p;
++        const helpers = count - 1;
++        p.threads = try a.alloc(std.Thread, helpers);
++        var made: usize = 0;
++        errdefer {
++            p.shutdown(made);
++            a.free(p.threads);
++        }
++        for (p.threads, 0..) |*t, idx| {
++            t.* = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ p, idx + 1 });
++            made += 1;
++        }
++        return p;
++    }
++
++    fn shutdown(p: *ComputePool, made: usize) void {
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.stop = true;
++        _ = std.c.pthread_cond_broadcast(&p.wake);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++        for (p.threads[0..made]) |t| t.join();
++    }
++
++    fn destroy(p: *ComputePool) void {
++        p.shutdown(p.threads.len);
++        if (p.threads.len > 0) p.a.free(p.threads);
++        p.a.destroy(p);
++    }
++
++    fn workerMain(p: *ComputePool, worker_id: usize) void {
++        var seen_gen: u64 = 0;
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        while (true) {
++            while (!p.stop and p.gen == seen_gen) {
++                _ = std.c.pthread_cond_wait(&p.wake, &p.mu);
++            }
++            if (p.stop) break;
++            seen_gen = p.gen;
++            const func = p.job_fn.?;
++            const ctx = p.job_ctx.?;
++            const total = p.job_total;
++            const chunks = p.job_chunks;
++            _ = std.c.pthread_mutex_unlock(&p.mu);
++
++            if (worker_id < chunks) {
++                const start = (total * worker_id) / chunks;
++                const end = (total * (worker_id + 1)) / chunks;
++                if (start < end) func(ctx, start, end);
++            }
++
++            _ = std.c.pthread_mutex_lock(&p.mu);
++            p.active_workers -= 1;
++            if (p.active_workers == 0) _ = std.c.pthread_cond_signal(&p.done);
++        }
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++
++    fn parallelFor(p: *ComputePool, total: usize, min_work: usize, ctx: *const anyopaque, func: Fn) void {
++        if (total == 0) return;
++        const workers = p.threads.len + 1;
++        if (workers <= 1 or total <= 1 or min_work < 65536) {
++            func(ctx, 0, total);
++            return;
++        }
++        const chunks = @min(workers, total);
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        p.job_fn = func;
++        p.job_ctx = ctx;
++        p.job_total = total;
++        p.job_chunks = chunks;
++        p.active_workers = p.threads.len;
++        p.gen += 1;
++        _ = std.c.pthread_cond_broadcast(&p.wake);
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++
++        // Caller runs chunk 0 directly.
++        const end0 = total / chunks;
++        if (end0 > 0) func(ctx, 0, end0);
++
++        _ = std.c.pthread_mutex_lock(&p.mu);
++        while (p.active_workers > 0) {
++            _ = std.c.pthread_cond_wait(&p.done, &p.mu);
++        }
++        _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++};
++
++fn dotProductColumn(
++    x_row: []const u16,
++    w_bytes: [*]const u8,
++    s_bytes: [*]const u8,
++    b_bytes: [*]const u8,
++    p: core.weight_only.Params,
++    col: usize,
++) f32 {
++    const k: usize = @intCast(p.k);
++    const group: usize = @intCast(p.group);
++    switch (p.format) {
++        .bf16 => {
++            const w_base = col * k;
++            var acc0: f32 = 0;
++            var acc1: f32 = 0;
++            var acc2: f32 = 0;
++            var acc3: f32 = 0;
++            var i: usize = 0;
++            while (i + 4 <= k) : (i += 4) {
++                acc0 = @mulAdd(f32, bfToF32(x_row[i]), bfToF32(readU16Le(w_bytes, w_base + i)), acc0);
++                acc1 = @mulAdd(f32, bfToF32(x_row[i + 1]), bfToF32(readU16Le(w_bytes, w_base + i + 1)), acc1);
++                acc2 = @mulAdd(f32, bfToF32(x_row[i + 2]), bfToF32(readU16Le(w_bytes, w_base + i + 2)), acc2);
++                acc3 = @mulAdd(f32, bfToF32(x_row[i + 3]), bfToF32(readU16Le(w_bytes, w_base + i + 3)), acc3);
++            }
++            var sum = (acc0 + acc1) + (acc2 + acc3);
++            while (i < k) : (i += 1) {
++                sum = @mulAdd(f32, bfToF32(x_row[i]), bfToF32(readU16Le(w_bytes, w_base + i)), sum);
++            }
++            return sum;
++        },
++        .mlx8 => {
++            const groups = k / group;
++            const w_row = w_bytes + col * k;
++            const g_base = col * groups;
++            var sum: f32 = 0;
++            var g: usize = 0;
++            while (g < groups) : (g += 1) {
++                const scale = readMeta(s_bytes, g_base + g, p.scale_kind);
++                const bias = readMeta(b_bytes, g_base + g, p.scale_kind);
++                const base_k = g * group;
++                var x_sum: f32 = 0;
++                var xw_sum: f32 = 0;
++                var j: usize = 0;
++                while (j < group) : (j += 1) {
++                    const xv = bfToF32(x_row[base_k + j]);
++                    const code: f32 = @floatFromInt(w_row[base_k + j]);
++                    x_sum += xv;
++                    xw_sum = @mulAdd(f32, xv, code, xw_sum);
++                }
++                sum = @mulAdd(f32, xw_sum, scale, @mulAdd(f32, x_sum, bias, sum));
++            }
++            return sum;
++        },
++        .mlx4 => {
++            const groups = k / group;
++            const w_row = w_bytes + col * (k / 2);
++            const g_base = col * groups;
++            var sum: f32 = 0;
++            var g: usize = 0;
++            while (g < groups) : (g += 1) {
++                const scale = readMeta(s_bytes, g_base + g, p.scale_kind);
++                const bias = readMeta(b_bytes, g_base + g, p.scale_kind);
++                const base_k = g * group;
++                var x_sum: f32 = 0;
++                var xw_sum: f32 = 0;
++                var j: usize = 0;
++                while (j < group) : (j += 2) {
++                    const byte = w_row[(base_k + j) >> 1];
++                    const xv0 = bfToF32(x_row[base_k + j]);
++                    const xv1 = bfToF32(x_row[base_k + j + 1]);
++                    const c0: f32 = @floatFromInt(byte & 0x0f);
++                    const c1: f32 = @floatFromInt(byte >> 4);
++                    x_sum += xv0 + xv1;
++                    xw_sum = @mulAdd(f32, xv0, c0, @mulAdd(f32, xv1, c1, xw_sum));
++                }
++                sum = @mulAdd(f32, xw_sum, scale, @mulAdd(f32, x_sum, bias, sum));
++            }
++            return sum;
++        },
++        .fp8 => {
++            const w_row = w_bytes + col * k;
++            const gs = p.global_scale;
++            var sum: f32 = 0;
++            for (0..k) |i| {
++                sum = @mulAdd(f32, bfToF32(x_row[i]), fp8E4M3ToF32(w_row[i]) * gs, sum);
++            }
++            return sum;
++        },
++        .nvfp4 => {
++            const w_row = w_bytes + col * (k / 2);
++            const s_row = s_bytes + col * (k / 16);
++            const gs = p.global_scale;
++            var sum: f32 = 0;
++            var blk: usize = 0;
++            const blocks = k / 16;
++            while (blk < blocks) : (blk += 1) {
++                const eff_scale = fp8E4M3ToF32(s_row[blk]) * gs;
++                const base_k = blk * 16;
++                const base_b = blk * 8;
++                var block_acc: f32 = 0;
++                inline for (0..8) |bi| {
++                    const byte = w_row[base_b + bi];
++                    const x0 = bfToF32(x_row[base_k + bi * 2]);
++                    const x1 = bfToF32(x_row[base_k + bi * 2 + 1]);
++                    block_acc = @mulAdd(f32, x0, fp4_lut[byte & 0x0f], block_acc);
++                    block_acc = @mulAdd(f32, x1, fp4_lut[byte >> 4], block_acc);
++                }
++                sum = @mulAdd(f32, block_acc, eff_scale, sum);
++            }
++            return sum;
++        },
++    }
++}
++
++pub const Gpu = struct {
++    const Self = @This();
++    pub const Storage = CpuStorage;
++    pub const kind: @import("native_admission.zig").Backend = .metal;
++
++    a: std.mem.Allocator,
++    backend: *CpuStorage,
++    c: *const cfg.Config,
++    pool: *ComputePool,
++    rope_freqs: []f32 = &.{},
++    scratch_arena: ?std.heap.ArenaAllocator = null,
++    trace: ?@import("node_trace.zig").Sink(CpuStorage) = null,
++    gdn_last_only: bool = false,
++    ple_last_only: bool = false,
++
++    pub fn load(a: std.mem.Allocator, b: *CpuStorage, c: *const cfg.Config, p: *cfg.Problem) !Self {
++        _ = try @import("native_admission.zig").check(c, .metal, p);
++        const pool = try ComputePool.create(a, cpuThreadsFromEnv());
++        errdefer pool.destroy();
++        var rope_freqs: []f32 = &.{};
++        var has_indexed = false;
++        for (c.kinds[0..c.layers]) |lk| {
++            if (lk == .indexed_attention) {
++                has_indexed = true;
++                break;
++            }
++        }
++        if (has_indexed) {
++            const half = c.rotary / 2;
++            rope_freqs = try a.alloc(f32, half);
++            for (rope_freqs, 0..) |*freq, i| {
++                freq.* = @floatCast(std.math.pow(f64, c.theta, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(c.rotary))));
++            }
++        }
++        return .{
++            .a = a,
++            .backend = b,
++            .c = c,
++            .pool = pool,
++            .rope_freqs = rope_freqs,
++        };
++    }
++
++    pub fn close(g: *Self) !void {
++        try g.backend.drain();
++        g.deinitDrained();
++    }
++
++    pub fn deinitDrained(g: *Self) void {
++        g.discard();
++        if (g.rope_freqs.len > 0) g.a.free(g.rope_freqs);
++        g.pool.destroy();
++        g.* = undefined;
++    }
++
++    pub fn begin(g: *Self) !void {
++        if (g.scratch_arena == null) g.scratch_arena = .init(g.a);
++    }
++
++    pub fn submit(g: *Self) !void {
++        if (g.scratch_arena) |*arena| {
++            _ = arena.reset(.retain_capacity);
++        }
++    }
++
++    pub fn discard(g: *Self) void {
++        if (g.scratch_arena) |*arena| arena.deinit();
++        g.scratch_arena = null;
++    }
++
++    pub fn sync(_: *Self) !void {}
++
++    pub fn read(_: *Self, t: Tensor, dst: []u8) !void {
++        @memcpy(dst, t.buffer.contents()[t.offset..][0..dst.len]);
++    }
++
++    fn tempAllocator(g: *Self) std.mem.Allocator {
++        if (g.scratch_arena == null) g.scratch_arena = .init(g.a);
++        return g.scratch_arena.?.allocator();
++    }
++
++    pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
++        const n: usize = @intCast(w.params.n);
++        const k: usize = @intCast(w.params.k);
++        if (x.kind != .bf16 or y.kind != .bf16 or x.width != k or y.rows != x.rows or y.width != n) {
++            return error.Qwen4ProjectionShape;
++        }
++        const ProjectCtx = struct {
++            x_bits: []const u16,
++            y_bits: []u16,
++            w_bytes: [*]const u8,
++            s_bytes: [*]const u8,
++            b_bytes: [*]const u8,
++            params: core.weight_only.Params,
++            rows: usize,
++            n: usize,
++            k: usize,
++
++            fn work(raw: *const anyopaque, col_start: usize, col_end: usize) void {
++                const self: *const @This() = @ptrCast(@alignCast(raw));
++                for (0..self.rows) |r| {
++                    const xr = self.x_bits[r * self.k ..][0..self.k];
++                    const yr = self.y_bits[r * self.n ..][0..self.n];
++                    for (col_start..col_end) |col| {
++                        yr[col] = f32ToBf(dotProductColumn(xr, self.w_bytes, self.s_bytes, self.b_bytes, self.params, col));
++                    }
++                }
++            }
++        };
++
++        var p = w.params;
++        p.rows = @intCast(x.rows);
++        const ctx: ProjectCtx = .{
++            .x_bits = bf16Slice(x),
++            .y_bits = bf16Slice(y),
++            .w_bytes = w.weight.contents(),
++            .s_bytes = w.scales.contents(),
++            .b_bytes = w.biases.contents(),
++            .params = p,
++            .rows = x.rows,
++            .n = n,
++            .k = k,
++        };
++        g.pool.parallelFor(n, x.rows * n * k, &ctx, ProjectCtx.work);
++    }
++
++    fn rmsNormSlice(out: []u16, x: []const u16, w: []const f32, group: usize, eps: f32) void {
++        var start: usize = 0;
++        while (start < x.len) : (start += group) {
++            var ss: f32 = 0;
++            for (x[start..][0..group]) |v| {
++                const fv = bfToF32(v);
++                ss = @mulAdd(f32, fv, fv, ss);
++            }
++            const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(group)) + eps);
++            for (start..start + group) |i| {
++                out[i] = f32ToBf(bfToF32(x[i]) * inv * w[i]);
++            }
++        }
++    }
++
++    pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
++        const partials = f32Slice(sums);
++        const w = f32Buf(n.buffer);
++        for (0..x.rows) |r| {
++            const xr = bf16Row(x, r);
++            for (0..sums.width) |part| {
++                var sum: f32 = 0;
++                for (xr[part * 256 ..][0..256]) |bits| {
++                    const fv = bfToF32(bits);
++                    sum = @mulAdd(f32, fv, fv, sum);
++                }
++                partials[r * sums.width + part] = sum;
++            }
++            rmsNormSlice(bf16Row(y, r), xr, w, g.c.hidden, eps);
++        }
++    }
++
++    pub fn hcActivation(_: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
++        const sf: f32 = @floatFromInt(streams);
++        for (bf16Slice(x), bf16Slice(y)) |in_bits, *out_bits| {
++            const divided = bfRound(bfToF32(in_bits) / sf);
++            const val = if (injection) 2.0 * bfRound(sigmoid(divided)) else silu(divided);
++            out_bits.* = f32ToBf(val);
++        }
++    }
++
++    pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
++        const inv_streams = 1.0 / @as(f32, @floatFromInt(g.c.streams));
++        for (0..x.rows) |r| {
++            const ur = bf16Row(up, r);
++            const xr = bf16Row(x, r);
++            const yr = bf16Row(y, r);
++            for (yr, 0..) |*out, d| {
++                var sum: f32 = 0;
++                for (0..g.c.streams) |s| {
++                    const i = s * y.width + d;
++                    sum += bfRound(bfRound(sigmoid(bfToF32(ur[i]))) * bfToF32(xr[i]));
++                }
++                out.* = f32ToBf(sum * inv_streams);
++            }
++        }
++    }
++
++    pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
++        const hidden = g.c.hidden;
++        const streams = g.c.streams;
++        const xb = bf16Slice(x);
++        const bb = bf16Slice(branch);
++        const ib = bf16Slice(injection);
++        const yb = bf16Slice(y);
++        for (0..x.rows) |r| {
++            for (0..streams) |s| {
++                const gate = bfToF32(ib[r * streams + s]);
++                const x_off = (r * streams + s) * hidden;
++                const b_off = r * hidden;
++                for (0..hidden) |d| {
++                    const prod = bfRound(bfToF32(bb[b_off + d]) * gate);
++                    yb[x_off + d] = f32ToBf(bfToF32(xb[x_off + d]) + prod);
++                }
++            }
++        }
++    }
++
++    pub fn swiglu(_: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
++        for (bf16Slice(gate), bf16Slice(up), bf16Slice(y)) |a, b, *out| {
++            out.* = f32ToBf(bfRound(silu(bfToF32(a))) * bfToF32(b));
++        }
++    }
++
++    pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
++        const c = g.c;
++        const ta = g.tempAllocator();
++        const l = state.layout.layers[layer];
++        const conv = stateView(u16, try state.current(l.conv));
++        const recurrent = stateView(f32, try state.current(l.recurrent));
++        const cw = f32Buf(w.conv);
++        const nw = f32Buf(w.norm.buffer);
++        const alog = f32Buf(w.alog);
++        const dt = f32Buf(w.dt);
++        const front = try ta.alloc(f32, c.convWidth());
++
++        for (0..x.rows) |r| {
++            const p = bf16Row(x, r);
++            for (front, 0..) |*out, i| {
++                var acc: f32 = 0;
++                for (0..c.conv) |tap| {
++                    const sample = if (tap == c.conv - 1) p[i] else conv[tap * front.len + i];
++                    acc = @mulAdd(f32, cw[i * c.conv + tap], bfToF32(sample), acc);
++                }
++                out.* = bfRound(silu(if (w.conv_bf16) bfRound(acc) else acc));
++            }
++            std.mem.copyForwards(u16, conv[0 .. conv.len - front.len], conv[front.len..]);
++            @memcpy(conv[conv.len - front.len ..], p[0..front.len]);
++
++            const q = front[0..c.keyWidth()];
++            const k = front[c.keyWidth()..][0..c.keyWidth()];
++            for (0..c.key_heads) |head| {
++                for ([_][]f32{ q[head * c.key_dim ..][0..c.key_dim], k[head * c.key_dim ..][0..c.key_dim] }, 0..) |v, which| {
++                    var ss: f32 = 0;
++                    for (v) |vv| ss = @mulAdd(f32, vv, vv, ss);
++                    const inv = (if (which == 0) 1.0 / @sqrt(@as(f32, @floatFromInt(c.key_dim))) else @as(f32, 1.0)) / @sqrt(ss + 1e-6);
++                    for (v) |*vv| vv.* *= inv;
++                }
++            }
++
++            const z = p[c.convWidth()..][0..c.valueWidth()];
++            const bp = p[c.convWidth() + c.valueWidth() ..][0..c.value_heads];
++            const ap = p[c.convWidth() + c.valueWidth() + c.value_heads ..];
++            const yr = bf16Row(y, r);
++
++            for (0..c.value_heads) |head| {
++                const kh = head / (c.value_heads / c.key_heads);
++                const keys = k[kh * c.key_dim ..][0..c.key_dim];
++                const queries = q[kh * c.key_dim ..][0..c.key_dim];
++                const a_val = bfToF32(ap[head]) + dt[head];
++                const decay = @exp(-@exp(alog[head]) * @log(1.0 + @exp(a_val)));
++                const beta = bfRound(sigmoid(bfToF32(bp[head])));
++                const out = yr[head * c.value_dim ..][0..c.value_dim];
++                for (out, 0..) |*outv, d| {
++                    const s = recurrent[(head * c.value_dim + d) * c.key_dim ..][0..c.key_dim];
++                    var predicted: f32 = 0;
++                    for (s, keys) |*sv, key| {
++                        sv.* *= decay;
++                        predicted = @mulAdd(f32, sv.*, key, predicted);
++                    }
++                    const correction = (front[2 * c.keyWidth() + head * c.value_dim + d] - predicted) * beta;
++                    var value: f32 = 0;
++                    for (s, keys, queries) |*sv, key, query| {
++                        sv.* = @mulAdd(f32, key, correction, sv.*);
++                        value = @mulAdd(f32, sv.*, query, value);
++                    }
++                    outv.* = f32ToBf(value);
++                }
++                var ss: f32 = 0;
++                for (out) |v| {
++                    const fv = bfToF32(v);
++                    ss = @mulAdd(f32, fv, fv, ss);
++                }
++                const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(c.value_dim)) + c.eps);
++                for (out, 0..) |*v, d| {
++                    const weighted = bfRound(bfToF32(v.*) * inv) * nw[d];
++                    const normed = if (w.norm.mid_bf16) bfRound(weighted) else weighted;
++                    const gate_v = bfToF32(z[head * c.value_dim + d]);
++                    v.* = f32ToBf(normed * (if (c.gate == .sigmoid) sigmoid(gate_v) else silu(gate_v)));
++                }
++            }
++
++            if (!state.lean or r + 1 == x.rows) {
++                @memcpy(stateView(u16, try state.row(r, l.conv)), conv);
++                @memcpy(stateView(f32, try state.row(r, l.recurrent)), recurrent);
++            }
++        }
++    }
++
++    fn applyNormAndRope(g: *Self, dst: []u16, src: []const u16, norm_w: []const f32, pos: usize) void {
++        rmsNormSlice(dst, src, norm_w, src.len, g.c.eps);
++        const half = g.c.rotary / 2;
++        const pf: f32 = @floatFromInt(pos);
++        for (0..half) |i| {
++            const angle = pf * g.rope_freqs[i];
++            const cos_a = @cos(angle);
++            const sin_a = @sin(angle);
++            const x0 = bfToF32(dst[i]);
++            const x1 = bfToF32(dst[i + half]);
++            dst[i] = f32ToBf(x0 * cos_a - x1 * sin_a);
++            dst[i + half] = f32ToBf(x1 * cos_a + x0 * sin_a);
++        }
++    }
++
++    pub fn indexed(g: *Self, _: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
++        const c = g.c;
++        const ta = g.tempAllocator();
++        const l = state.layout.layers[layer];
++        const keys = stateView(u16, try state.kv(l.key));
++        const values = stateView(u16, try state.kv(l.value));
++        const raw = stateView(u16, try state.kv(l.index));
++        const pool_kv = stateView(u16, try state.kv(l.pooled));
++
++        const qn_w = f32Buf(w.qn.buffer);
++        const kn_w = f32Buf(w.kn.buffer);
++        const iqn_w = f32Buf(w.iqn.buffer);
++        const ikn_w = f32Buf(w.ikn.buffer);
++
++        const hd = c.head_dim;
++        const di = c.index_dim;
++        const kw = c.kv_heads * hd;
++        const gqa_group = c.heads / c.kv_heads;
++        const inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
++        const inv_sqrt_di = 1.0 / @sqrt(@as(f32, @floatFromInt(di)));
++
++        const q_tmp = try ta.alloc(u16, hd);
++        const iq_tmp = try ta.alloc(u16, di);
++        const pooled_tmp = try ta.alloc(u16, di);
++        const out_acc = try ta.alloc(f32, hd);
++
++        for (0..x.rows) |r| {
++            const pos = state.base_pos + r;
++            const p = bf16Row(x, r);
++            const qr = p[0 .. 2 * c.heads * hd];
++            const kr = p[qr.len..][0..kw];
++            const vr = p[qr.len + kw ..][0..kw];
++            const ir = p[qr.len + 2 * kw ..];
++
++            for (0..c.kv_heads) |kh| {
++                g.applyNormAndRope(keys[pos * kw + kh * hd ..][0..hd], kr[kh * hd ..][0..hd], kn_w, pos);
++            }
++            @memcpy(values[pos * kw ..][0..kw], vr);
++            @memcpy(raw[pos * di ..][0..di], ir[c.index_heads * di ..][0..di]);
++
++            const blocks = (pos + 1) / c.index_ratio;
++            if ((pos + 1) % c.index_ratio == 0) {
++                const b_idx = blocks - 1;
++                const inv_ratio = 1.0 / @as(f32, @floatFromInt(c.index_ratio));
++                for (pooled_tmp, 0..) |*v, d| {
++                    var sum: f32 = 0;
++                    for (0..c.index_ratio) |j| sum += bfToF32(raw[(b_idx * c.index_ratio + j) * di + d]);
++                    v.* = f32ToBf(sum * inv_ratio);
++                }
++                g.applyNormAndRope(pool_kv[b_idx * di ..][0..di], pooled_tmp, ikn_w, b_idx * c.index_ratio);
++            }
++
++            // Build selected token indices: sparse top-k blocks + active trailing tokens.
++            const max_selected = c.index_budget + c.index_ratio;
++            var ids = try ta.alloc(usize, @min(pos + 1, max_selected));
++            var n_ids: usize = 0;
++            const take_blocks = @min(blocks, c.index_budget / c.index_ratio);
++            if (blocks <= take_blocks) {
++                for (0..pos + 1) |t_idx| {
++                    ids[n_ids] = t_idx;
++                    n_ids += 1;
++                }
++            } else {
++                const scores = try ta.alloc(f32, blocks);
++                @memset(scores, 0);
++                for (0..c.index_heads) |ih| {
++                    g.applyNormAndRope(iq_tmp, ir[ih * di ..][0..di], iqn_w, pos);
++                    for (scores, 0..) |*score, b_idx| {
++                        const pk = pool_kv[b_idx * di ..][0..di];
++                        var dot: f32 = 0;
++                        for (iq_tmp, pk) |qv, kv| dot = @mulAdd(f32, bfToF32(qv), bfToF32(kv), dot);
++                        score.* += @max(@as(f32, 0), dot) * inv_sqrt_di;
++                    }
++                }
++                const chosen = try ta.alloc(usize, blocks);
++                for (chosen, 0..) |*v, i| v.* = i;
++                std.mem.sort(usize, chosen, scores, struct {
++                    fn less(sc: []const f32, a: usize, b: usize) bool {
++                        return sc[a] > sc[b] or (sc[a] == sc[b] and a < b);
++                    }
++                }.less);
++                std.mem.sort(usize, chosen[0..take_blocks], {}, std.sort.asc(usize));
++                for (chosen[0..take_blocks]) |b_idx| {
++                    for (0..c.index_ratio) |j| {
++                        ids[n_ids] = b_idx * c.index_ratio + j;
++                        n_ids += 1;
++                    }
++                }
++                for (blocks * c.index_ratio .. pos + 1) |t_idx| {
++                    ids[n_ids] = t_idx;
++                    n_ids += 1;
++                }
++            }
++
++            const yr = bf16Row(y, r);
++            for (0..c.heads) |head| {
++                const kh = head / gqa_group;
++                g.applyNormAndRope(q_tmp, qr[head * 2 * hd ..][0..hd], qn_w, pos);
++                const gate_slice = qr[head * 2 * hd + hd ..][0..hd];
++
++                // Online softmax causal attention over selected positions.
++                var m_max: f32 = -std.math.inf(f32);
++                var l_sum: f32 = 0;
++                @memset(out_acc, 0);
++                for (ids[0..n_ids]) |src_pos| {
++                    const kv_k = keys[src_pos * kw + kh * hd ..][0..hd];
++                    var dot: f32 = 0;
++                    for (q_tmp, kv_k) |qv, kv| dot = @mulAdd(f32, bfToF32(qv), bfToF32(kv), dot);
++                    const s = dot * inv_sqrt_hd;
++                    if (s > m_max) {
++                        const scale = if (l_sum == 0) @as(f32, 0) else @exp(m_max - s);
++                        for (out_acc) |*ov| ov.* *= scale;
++                        l_sum = l_sum * scale + 1.0;
++                        m_max = s;
++                        const kv_v = values[src_pos * kw + kh * hd ..][0..hd];
++                        for (out_acc, kv_v) |*ov, vv| ov.* += bfToF32(vv);
++                    } else {
++                        const w_exp = @exp(s - m_max);
++                        l_sum += w_exp;
++                        const kv_v = values[src_pos * kw + kh * hd ..][0..hd];
++                        for (out_acc, kv_v) |*ov, vv| ov.* = @mulAdd(f32, w_exp, bfToF32(vv), ov.*);
++                    }
++                }
++                const inv_l = if (l_sum > 0) 1.0 / l_sum else 0.0;
++                const y_head = yr[head * hd ..][0..hd];
++                for (0..hd) |d| {
++                    const attn_bf = bfRound(out_acc[d] * inv_l);
++                    y_head[d] = f32ToBf(attn_bf * bfRound(sigmoid(bfToF32(gate_slice[d]))));
++                }
++            }
++        }
++    }
++
++    pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, _: Tensor) !void {
++        const c = g.c;
++        const ta = g.tempAllocator();
++        const l = state.layout.layers[layer];
++        const tail = stateView(u16, try state.current(l.ple));
++        const kw = f32Buf(w.key_norm.buffer);
++        const qw = f32Buf(w.query_norm.buffer);
++        const cnw = f32Buf(w.conv_norm.buffer);
++        const cw = f32Buf(w.conv);
++
++        const key = try ta.alloc(u16, c.wide());
++        const query = try ta.alloc(u16, c.wide());
++        const inv_sqrt_h = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hidden)));
++
++        for (0..h.rows) |r| {
++            const p = bf16Row(projections, r);
++            const hr = bf16Row(h, r);
++            const gr = bf16Row(gated, r);
++            const nr = bf16Row(normed, r);
++            rmsNormSlice(key, p[0..c.wide()], kw, c.hidden, c.eps);
++            rmsNormSlice(query, hr, qw, c.hidden, c.eps);
++            const value = p[c.wide()..];
++            for (0..c.streams) |s| {
++                var sum: f32 = 0;
++                for (0..c.hidden) |d| {
++                    sum += bfRound(bfToF32(key[s * c.hidden + d]) * bfToF32(query[s * c.hidden + d]));
++                }
++                const dot = bfRound(bfRound(sum) * inv_sqrt_h);
++                const root = if (dot == 0) @as(f32, 0) else std.math.copysign(@sqrt(@max(@abs(dot), 1e-6)), dot);
++                const gate = bfRound(sigmoid(bfRound(root)));
++                for (0..c.hidden) |d| {
++                    gr[s * c.hidden + d] = f32ToBf(gate * bfToF32(value[d]));
++                }
++            }
++            rmsNormSlice(nr, gr, cnw, c.hidden, c.eps);
++            for (hr, 0..) |*v, d| {
++                var sum: f32 = 0;
++                for (0..c.ple_conv) |tap| {
++                    const from = tap * c.ngram;
++                    const xv = if (from == (c.ple_conv - 1) * c.ngram) nr[d] else tail[from * c.wide() + d];
++                    sum += bfToF32(xv) * cw[d * c.ple_conv + tap];
++                }
++                const branch = bfRound(silu(bfRound(sum)));
++                v.* = f32ToBf(bfToF32(v.*) + bfRound(bfToF32(gr[d]) + branch));
++            }
++            std.mem.copyForwards(u16, tail[0 .. tail.len - c.wide()], tail[c.wide()..]);
++            @memcpy(tail[tail.len - c.wide() ..], nr);
++            if (!state.lean or r + 1 == h.rows) {
++                @memcpy(stateView(u16, try state.row(r, l.ple)), tail);
++            }
++        }
++    }
++
++    /// fp32 router logits [rows, experts + 1] with the shared gate's logit in column `experts`.
++    pub fn routerLogits(_: *Self, router: Model.Matrix, gate: Model.Matrix, x: Tensor, logits: Tensor) !void {
++        if (router.params.format != .bf16 or gate.params.format != .bf16 or gate.params.n != 1) return error.Qwen4RouterFormat;
++        const experts: usize = @intCast(router.params.n);
++        const k: usize = @intCast(router.params.k);
++        if (x.kind != .bf16 or x.width != k or logits.kind != .f32 or logits.rows != x.rows or logits.width != experts + 1) {
++            return error.Qwen4RoutedShape;
++        }
++        const rw = router.weight.contents();
++        const gw = gate.weight.contents();
++        const lf = f32Slice(logits);
++        for (0..x.rows) |r| {
++            const xr = bf16Row(x, r);
++            const row_out = lf[r * (experts + 1) ..][0 .. experts + 1];
++            for (0..experts) |e| {
++                var acc: f32 = 0;
++                const base = e * k;
++                for (0..k) |j| acc = @mulAdd(f32, bfToF32(xr[j]), bfToF32(readU16Le(rw, base + j)), acc);
++                row_out[e] = acc;
++            }
++            var g_acc: f32 = 0;
++            for (0..k) |j| g_acc = @mulAdd(f32, bfToF32(xr[j]), bfToF32(readU16Le(gw, j)), g_acc);
++            row_out[experts] = g_acc;
++        }
++    }
++
++    /// CUDA / Metal exact route semantics: top-k descending (lower id on ties), softmax rounded to bf16,
++    /// sentinel id `experts` in slot `topk` with bf16(sigmoid(bf16(z[experts]))).
++    pub fn moeRoute(_: *Self, logits: Tensor, pick: Tensor, weight: Tensor, experts: usize, topk: usize) !void {
++        if (logits.width != experts + 1 or pick.rows != logits.rows or pick.width != topk + 1 or weight.rows != logits.rows or weight.width != topk + 1) {
++            return error.Qwen4RoutedShape;
++        }
++        const lf = f32Slice(logits);
++        const pf = u32Slice(pick);
++        const wf = f32Slice(weight);
++        const stride = topk + 1;
++        for (0..logits.rows) |r| {
++            const z = lf[r * (experts + 1) ..][0 .. experts + 1];
++            var sel_id: [16]u32 = undefined;
++            var sel_v: [16]f32 = undefined;
++            for (0..topk) |k| {
++                var best_v: f32 = -std.math.inf(f32);
++                var best_i: usize = 0;
++                for (0..experts) |e| {
++                    var taken = false;
++                    for (0..k) |prev| if (sel_id[prev] == e) {
++                        taken = true;
++                        break;
++                    };
++                    if (taken) continue;
++                    const v = z[e];
++                    if (v > best_v or (v == best_v and e < best_i)) {
++                        best_v = v;
++                        best_i = e;
++                    }
++                }
++                sel_id[k] = @intCast(best_i);
++                sel_v[k] = best_v;
++            }
++            const top = sel_v[0];
++            var ex: [16]f32 = undefined;
++            var sum: f32 = 0;
++            for (0..topk) |k| {
++                ex[k] = @exp(sel_v[k] - top);
++                sum += ex[k];
++            }
++            const base = r * stride;
++            for (0..topk) |k| {
++                pf[base + k] = sel_id[k];
++                wf[base + k] = bfRound(ex[k] / sum);
++            }
++            pf[base + topk] = @intCast(experts);
++            wf[base + topk] = bfRound(sigmoid(bfRound(z[experts])));
++        }
++    }
++
++    pub fn moeExperts(g: *Self, pool: Model.Pool, slot_map: CpuStorage.Buffer, map_offset: usize, x: Tensor, ids: Tensor, out: Tensor, repeat: usize) !void {
++        return g.moeExpertsKeep(pool, slot_map, map_offset, x, ids, out, repeat, false);
++    }
++
++    /// Multi-threaded indexed NVFP4 expert projection over either a resident pool or a flash-streamed expert_cache slab.
++    pub fn moeExpertsKeep(g: *Self, pool: Model.Pool, slot_map: CpuStorage.Buffer, map_offset: usize, x: Tensor, ids: Tensor, out: Tensor, repeat: usize, keep: bool) !void {
++        const slots = out.rows;
++        if (x.kind != .bf16 or out.kind != .bf16 or x.width != pool.k or out.width != pool.n or repeat == 0 or x.rows * repeat < slots or try ids.bytes() < slots * 4) {
++            return error.Qwen4RoutedShape;
++        }
++        const MoeCtx = struct {
++            x_bits: []const u16,
++            out_bits: []u16,
++            w_base: [*]const u8,
++            s_base: [*]const u8,
++            gs_buf: [*]const f32,
++            ids_ptr: [*]const u32,
++            map_ptr: [*]const u32,
++            slots: usize,
++            n: usize,
++            k: usize,
++            repeat: usize,
++            w_stride: usize,
++            s_stride: usize,
++            keep: bool,
++
++            fn work(raw: *const anyopaque, task_start: usize, task_end: usize) void {
++                const self: *const @This() = @ptrCast(@alignCast(raw));
++                const blocks = self.k / 16;
++                const k_half = self.k / 2;
++                const k_s = self.k / 16;
++                for (task_start..task_end) |task| {
++                    const slot = task / self.n;
++                    const col = task % self.n;
++                    const eid = self.ids_ptr[slot];
++                    const pslot = self.map_ptr[eid];
++                    if (pslot == unmapped_slot) {
++                        if (!self.keep) self.out_bits[slot * self.n + col] = 0;
++                        continue;
++                    }
++                    const ew = self.w_base + @as(usize, pslot) * self.w_stride + col * k_half;
++                    const es = self.s_base + @as(usize, pslot) * self.s_stride + col * k_s;
++                    const gs = self.gs_buf[pslot];
++                    const xr = self.x_bits[(slot / self.repeat) * self.k ..][0..self.k];
++                    var sum: f32 = 0;
++                    for (0..blocks) |blk| {
++                        const eff_scale = fp8E4M3ToF32(es[blk]) * gs;
++                        const base_k = blk * 16;
++                        const base_b = blk * 8;
++                        var block_acc: f32 = 0;
++                        inline for (0..8) |bi| {
++                            const byte = ew[base_b + bi];
++                            const x0 = bfToF32(xr[base_k + bi * 2]);
++                            const x1 = bfToF32(xr[base_k + bi * 2 + 1]);
++                            block_acc = @mulAdd(f32, x0, fp4_lut[byte & 0x0f], block_acc);
++                            block_acc = @mulAdd(f32, x1, fp4_lut[byte >> 4], block_acc);
++                        }
++                        sum = @mulAdd(f32, block_acc, eff_scale, sum);
++                    }
++                    self.out_bits[slot * self.n + col] = f32ToBf(sum);
++                }
++            }
++        };
++
++        const ctx: MoeCtx = .{
++            .x_bits = bf16Slice(x),
++            .out_bits = bf16Slice(out),
++            .w_base = pool.weight.contents() + pool.w_offset,
++            .s_base = pool.scales.contents() + pool.s_offset,
++            .gs_buf = @ptrCast(@alignCast(pool.globals.contents())),
++            .ids_ptr = @ptrCast(@alignCast(ids.buffer.contents() + ids.offset)),
++            .map_ptr = @ptrCast(@alignCast(slot_map.contents() + map_offset)),
++            .slots = slots,
++            .n = pool.n,
++            .k = pool.k,
++            .repeat = repeat,
++            .w_stride = pool.w_stride,
++            .s_stride = pool.s_stride,
++            .keep = keep,
++        };
++        const total_tasks = slots * pool.n;
++        g.pool.parallelFor(total_tasks, total_tasks * pool.k, &ctx, MoeCtx.work);
++    }
++
++    pub fn moeCombine(_: *Self, ys: Tensor, weights: Tensor, out: Tensor, slots: usize) !void {
++        const y_bits = bf16Slice(ys);
++        const w_vals = f32Slice(weights);
++        const o_bits = bf16Slice(out);
++        const hidden = out.width;
++        for (0..out.rows) |r| {
++            for (0..hidden) |j| {
++                var acc: f32 = 0;
++                for (0..slots) |s| {
++                    acc = @mulAdd(f32, bfToF32(y_bits[(r * slots + s) * hidden + j]), w_vals[r * slots + s], acc);
++                }
++                o_bits[r * hidden + j] = f32ToBf(acc);
++            }
++        }
++    }
++
++    pub fn moeCombineShared(_: *Self, ys: Tensor, weight: Tensor, out: Tensor, topk: usize) !void {
++        if (ys.rows != out.rows * (topk + 1) or ys.width != out.width or weight.rows != out.rows or weight.width != topk + 1) {
++            return error.Qwen4RoutedShape;
++        }
++        const y_bits = bf16Slice(ys);
++        const w_vals = f32Slice(weight);
++        const o_bits = bf16Slice(out);
++        const hidden = out.width;
++        const stride = topk + 1;
++        for (0..out.rows) |r| {
++            for (0..hidden) |j| {
++                var acc: f32 = 0;
++                for (0..topk) |k| {
++                    acc = @mulAdd(f32, bfToF32(y_bits[(r * stride + k) * hidden + j]), w_vals[r * stride + k], acc);
++                }
++                const sh = bfToF32(o_bits[r * hidden + j]);
++                acc = @mulAdd(f32, sh, w_vals[r * stride + topk], acc);
++                o_bits[r * hidden + j] = f32ToBf(acc);
++            }
++        }
++    }
++};
++
++pub const Loader = struct {
++    pub fn load(_: @This(), a: std.mem.Allocator, b: *Storage, c: *const cfg.Config, p: *cfg.Problem) !Gpu {
++        return Gpu.load(a, b, c, p);
++    }
++};
+diff --git a/zig/src/families/qwen4/cpu_storage.zig b/zig/src/families/qwen4/cpu_storage.zig
+new file mode 100644
+index 00000000..c1f85701
+--- /dev/null
++++ b/zig/src/families/qwen4/cpu_storage.zig
+@@ -0,0 +1,125 @@
++//! Host-memory storage backend for Android (aarch64-linux-android) and Linux CPU/hybrid execution.
++//! Implements the exact Storage + Buffer contract expected by Qwen4 Engine, Placed, and expert_cache
++//! (including `fill`, `contents()`, and `length()`), returning large >= 1 MiB buffers straight to the OS.
++const std = @import("std");
++
++pub const Backend = struct {
++    const Self = @This();
++    const large_threshold: usize = 1 << 20;
++
++    pub const Buffer = struct {
++        ptr: ?[*]align(64) u8 = null,
++        len: usize = 0,
++        cap: usize = 0,
++        via_page: bool = false,
++
++        pub fn contents(self: Buffer) [*]u8 {
++            return @ptrCast(self.ptr orelse unreachable);
++        }
++
++        pub fn length(self: Buffer) usize {
++            return self.len;
++        }
++    };
++
++    a: std.mem.Allocator = std.heap.c_allocator,
++    allocated_bytes: u64 = 0,
++    peak_bytes: u64 = 0,
++    live_buffers: usize = 0,
++
++    pub fn allocationBytes(n: usize) !u64 {
++        return n;
++    }
++
++    pub fn allocate(self: *Self, n: usize) !Buffer {
++        const alloc_len = @max(n, 64);
++        const cap = std.mem.alignForward(usize, alloc_len, 64);
++        const via_page = cap >= large_threshold;
++        const slice: []align(64) u8 = if (via_page) blk: {
++            const page = std.heap.page_allocator.alignedAlloc(u8, .@"64", cap) catch return error.OutOfMemory;
++            break :blk page;
++        } else blk: {
++            const mem = self.a.alignedAlloc(u8, .@"64", cap) catch return error.OutOfMemory;
++            break :blk mem;
++        };
++        @memset(slice[0..n], 0);
++        self.allocated_bytes += cap;
++        if (self.allocated_bytes > self.peak_bytes) self.peak_bytes = self.allocated_bytes;
++        self.live_buffers += 1;
++        return .{ .ptr = slice.ptr, .len = n, .cap = cap, .via_page = via_page };
++    }
++
++    fn span(b: Buffer, offset: usize, n: usize) !void {
++        if (offset > b.len or n > b.len - offset) return error.Qwen4StateRange;
++    }
++
++    pub fn zero(_: *Self, b: Buffer, offset: usize, n: usize) !void {
++        try span(b, offset, n);
++        if (n == 0) return;
++        @memset(b.contents()[offset..][0..n], 0);
++    }
++
++    pub fn copy(_: *Self, to: Buffer, to_offset: usize, from: Buffer, from_offset: usize, n: usize) !void {
++        try span(to, to_offset, n);
++        try span(from, from_offset, n);
++        if (n == 0) return;
++        const dst = to.contents()[to_offset..][0..n];
++        const src = from.contents()[from_offset..][0..n];
++        if (to.ptr == from.ptr and to_offset > from_offset and to_offset < from_offset + n) {
++            std.mem.copyBackwards(u8, dst, src);
++        } else {
++            std.mem.copyForwards(u8, dst, src);
++        }
++    }
++
++    pub fn upload(self: *Self, bytes: []const u8) !Buffer {
++        const buffer = try self.allocate(bytes.len);
++        if (bytes.len > 0) @memcpy(buffer.contents()[0..bytes.len], bytes);
++        return buffer;
++    }
++
++    /// Direct load-time placement into host memory; its presence enables `Placed(Backend).cacheable`.
++    pub fn fill(_: *Self, to: Buffer, offset: usize, bytes: []const u8) !void {
++        try span(to, offset, bytes.len);
++        if (bytes.len == 0) return;
++        @memcpy(to.contents()[offset..][0..bytes.len], bytes);
++    }
++
++    pub fn write(_: *Self, to: Buffer, offset: usize, bytes: []const u8) !void {
++        try span(to, offset, bytes.len);
++        if (bytes.len == 0) return;
++        @memcpy(to.contents()[offset..][0..bytes.len], bytes);
++    }
++
++    pub fn release(self: *Self, b: Buffer) void {
++        const p = b.ptr orelse return;
++        const slice: []align(64) u8 = p[0..b.cap];
++        if (b.via_page) {
++            std.heap.page_allocator.free(slice);
++        } else {
++            self.a.free(slice);
++        }
++        self.allocated_bytes -|= b.cap;
++        self.live_buffers -|= 1;
++    }
++
++    pub fn drain(_: *Self) !void {}
++};
++
++test "CpuStorage allocates, fills, copies, tracks peak bytes, and releases cleanly" {
++    var b: Backend = .{ .a = std.testing.allocator };
++    const buf = try b.upload("tensorfold-android");
++    try std.testing.expectEqual(@as(usize, 18), buf.length());
++    try std.testing.expectEqualStrings("tensorfold-android", buf.contents()[0..18]);
++    const dst = try b.allocate(18);
++    try b.copy(dst, 0, buf, 0, 18);
++    try std.testing.expectEqualStrings("tensorfold-android", dst.contents()[0..18]);
++    try b.zero(dst, 0, 10);
++    try std.testing.expectEqual(@as(u8, 0), dst.contents()[0]);
++    try std.testing.expectEqualStrings("-android", dst.contents()[10..18]);
++    b.release(dst);
++    b.release(buf);
++    try std.testing.expectEqual(@as(usize, 0), b.live_buffers);
++    try std.testing.expectEqual(@as(u64, 0), b.allocated_bytes);
++    try std.testing.expect(b.peak_bytes >= 128);
++}
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 9e45e361..eca10e30 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -17,8 +17,8 @@ pub fn centeredNorm(name: []const u8) bool {
+ pub fn Placed(comptime B: type) type {
+     return struct {
+         const Self = @This();
+-        /// Only a host-visible backend on Darwin (Metal shared storage, F_NOCACHE reads; macOS and iOS) can stream experts.
+-        pub const cacheable = @import("builtin").os.tag.isDarwin() and @hasDecl(B, "fill");
++        /// Host-visible backends on Darwin (Metal shared storage, F_NOCACHE) and Linux/Android (posix_fadvise) can stream experts.
++        pub const cacheable = (@import("builtin").os.tag.isDarwin() or @import("builtin").os.tag == .linux) and @hasDecl(B, "fill");
+         pub const Cache = if (cacheable) @import("expert_cache.zig").Cache(B) else void;
+         pub const Matrix = struct {
+             weight: B.Buffer,
+diff --git a/zig/src/families/qwen4/expert_source.zig b/zig/src/families/qwen4/expert_source.zig
+index 1b70bd7b..1edf15b0 100644
+--- a/zig/src/families/qwen4/expert_source.zig
++++ b/zig/src/families/qwen4/expert_source.zig
+@@ -68,6 +68,13 @@ pub const Source = struct {
+         if (n > expanded.len) return error.InvalidExpertComponents;
+         if (s.pool) |p| return p.readMany(s.files, expanded[0..n], stats, s.ahead);
+         var at: usize = 0;
+-        while (at < n) : (at += batch_width) try fsr.io_macos.readManyWide(batch_width, s.files, expanded[at..@min(n, at + batch_width)], stats);
++        while (at < n) : (at += batch_width) {
++            const slice = expanded[at..@min(n, at + batch_width)];
++            if (comptime @import("builtin").os.tag.isDarwin()) {
++                try fsr.io_macos.readManyWide(batch_width, s.files, slice, stats);
++            } else {
++                try fsr.io_linux.readManyWide(batch_width, s.files, slice, stats);
++            }
++        }
+     }
+ };
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 20616b10..7c58d669 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -742,7 +742,7 @@ pub fn Ops(comptime G: type) type {
+             var t: std.c.timespec = undefined;
+             _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t);
+             const now = @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+-            const gs = o.gpu.backend.commands.?.gpu_seconds;
++            const gs: f64 = if (comptime @hasField(B, "commands")) o.gpu.backend.commands.?.gpu_seconds else 0;
+             if (Prof.last != 0) {
+                 Prof.acc[@intFromEnum(f)] += now - Prof.last;
+                 Prof.gpu[@intFromEnum(f)] += gs - Prof.gpu_last;
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index 3cebc1dc..6a3c3a47 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -17,7 +17,11 @@ pub const cuda_draw = @import("cuda_draw.zig");
+ pub const metal_draw = @import("metal_draw.zig");
+ pub const metal_gpu = @import("metal_gpu.zig");
+ pub const cuda_gpu = @import("cuda_gpu.zig");
++pub const cpu_storage = @import("cpu_storage.zig");
++pub const cpu_gpu = @import("cpu_gpu.zig");
++pub const android_vulkan = @import("android_vulkan.zig");
+ pub const reader = @import("reader.zig");
++pub const reader_fixture = @import("reader_fixture.zig");
+ pub const node_gate = @import("node_gate.zig");
+ pub const node_trace = @import("node_trace.zig");
+ pub const node_capture = @import("node_capture.zig");
+diff --git a/zig/src/families/qwen4/read_pool.zig b/zig/src/families/qwen4/read_pool.zig
+index 180f0468..275cfe45 100644
+--- a/zig/src/families/qwen4/read_pool.zig
++++ b/zig/src/families/qwen4/read_pool.zig
+@@ -33,12 +33,15 @@ pub fn aheadQosFromEnv() bool {
+     return std.mem.eql(u8, std.mem.span(raw), "1");
+ }
+ 
+-extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
++const DarwinQos = struct {
++    extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
++};
++
+ /// For a thread's entry on Apple systems: QOS_CLASS_USER_INTERACTIVE, as the thread that waits for it has. A thread
+ /// spawned without a class may be scheduled on the efficiency cores (iOS), where a token's reads and demands lag.
+ pub fn raiseQos() void {
+     if (comptime !builtin.os.tag.isDarwin()) return;
+-    if (qosFromEnv()) _ = pthread_set_qos_class_self_np(0x21, 0);
++    if (qosFromEnv()) _ = DarwinQos.pthread_set_qos_class_self_np(0x21, 0);
+ }
+ 
+ fn nowNs() u64 {
+@@ -49,7 +52,7 @@ fn nowNs() u64 {
+ 
+ pub const Pool = struct {
+     const Batch = struct { left: usize, failed: bool = false, bytes: u64 = 0 };
+-    const Item = struct { fd: c_int, request: fsr.reader.Request, batch: *Batch };
++    const Item = struct { fd: c_int, uncached: bool, request: fsr.reader.Request, batch: *Batch };
+     const capacity = 256;
+ 
+     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+@@ -114,7 +117,7 @@ pub const Pool = struct {
+                 until = p.device_free_ns;
+             }
+             _ = std.c.pthread_mutex_unlock(&p.mu);
+-            const ok = if (readAll(item.fd, item.request)) true else |_| false;
++            const ok = if (readAll(item.fd, item.uncached, item.request)) true else |_| false;
+             if (until != 0) {
+                 const t = nowNs();
+                 if (t < until) {
+@@ -133,7 +136,7 @@ pub const Pool = struct {
+         _ = std.c.pthread_mutex_unlock(&p.mu);
+     }
+ 
+-    fn readAll(fd: c_int, request: fsr.reader.Request) !void {
++    fn readAll(fd: c_int, uncached: bool, request: fsr.reader.Request) !void {
+         var at: usize = 0;
+         const dst = request.destination;
+         while (at < dst.len) {
+@@ -145,6 +148,9 @@ pub const Pool = struct {
+             if (n == 0) return error.ShortRead;
+             at += @intCast(n);
+         }
++        if (comptime builtin.os.tag == .linux) {
++            if (uncached and dst.len > 0) fsr.file.dropPageCache(fd, request.span.offset, dst.len);
++        }
+     }
+ 
+     /// Every request read in full before return (`ahead` queues behind demand reads); the first failure is returned.
+@@ -155,7 +161,10 @@ pub const Pool = struct {
+         }
+         if (requests.len == 0) return;
+         if (p.threads.len == 0) {
+-            for (requests) |request| try readAll(files[request.span.file].fd, request);
++            for (requests) |request| {
++                const f = files[request.span.file];
++                try readAll(f.fd, f.uncached, request);
++            }
+         } else {
+             var batch: Batch = .{ .left = requests.len };
+             const q = &p.queues[@intFromBool(ahead)];
+@@ -165,7 +174,8 @@ pub const Pool = struct {
+             while (queued < requests.len) {
+                 while (q.len == capacity) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+                 const request = requests[queued];
+-                q.items[(q.head + q.len) % capacity] = .{ .fd = files[request.span.file].fd, .request = request, .batch = &batch };
++                const f = files[request.span.file];
++                q.items[(q.head + q.len) % capacity] = .{ .fd = f.fd, .uncached = f.uncached, .request = request, .batch = &batch };
+                 q.len += 1;
+                 queued += 1;
+                 _ = std.c.pthread_cond_signal(&p.work);
+diff --git a/zig/src/families/qwen4/reader_fixture.zig b/zig/src/families/qwen4/reader_fixture.zig
+index 81d2d055..a73ae2cc 100644
+--- a/zig/src/families/qwen4/reader_fixture.zig
++++ b/zig/src/families/qwen4/reader_fixture.zig
+@@ -93,9 +93,45 @@ fn writeOptions(tmp: std.testing.TmpDir, a: std.mem.Allocator, c: *const cfg.Con
+     return writeDir(tmp.dir, std.testing.io, a, c, broken, nonzero, f32_vectors);
+ }
+ pub fn writeDir(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config, broken: bool, nonzero: bool, f32_vectors: bool) !void {
++    return writeDirWithOrder(dir, io, a, c, broken, nonzero, f32_vectors, false);
++}
++pub fn writeDirContiguousExperts(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config, nonzero: bool) !void {
++    return writeDirWithOrder(dir, io, a, c, false, nonzero, false, true);
++}
++fn expertSortKey(name: []const u8) struct { group: u8, suffix: u8 } {
++    if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) return .{ .group = 0, .suffix = 0 };
++    if (std.mem.endsWith(u8, name, ".weight")) return .{ .group = 1, .suffix = 0 };
++    if (std.mem.endsWith(u8, name, ".weight_scale")) return .{ .group = 1, .suffix = 1 };
++    return .{ .group = 1, .suffix = 2 };
++}
++fn expertPrefix(name: []const u8) []const u8 {
++    const marker = ".mlp.experts.";
++    const pos = std.mem.indexOf(u8, name, marker) orelse return name;
++    var i = pos + marker.len;
++    while (i < name.len and name[i] != '.') : (i += 1) {}
++    return name[0..i];
++}
++fn writeDirWithOrder(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config, broken: bool, nonzero: bool, f32_vectors: bool, contiguous_experts: bool) !void {
+     var sink: Sink = .{ .a = a, .c = c, .broken = broken, .nonzero = nonzero, .f32_vectors = f32_vectors };
+     var p: cfg.Problem = .{};
+     try weights.walk(c, .causal, &sink, &p);
++    if (contiguous_experts) {
++        std.mem.sort(Item, sink.list.items, {}, struct {
++            fn lt(_: void, x: Item, y: Item) bool {
++                const kx = expertSortKey(x.name);
++                const ky = expertSortKey(y.name);
++                if (kx.group != ky.group) return kx.group < ky.group;
++                if (kx.group == 1) {
++                    const px = expertPrefix(x.name);
++                    const py = expertPrefix(y.name);
++                    const cmp = std.mem.order(u8, px, py);
++                    if (cmp != .eq) return cmp == .lt;
++                    if (kx.suffix != ky.suffix) return kx.suffix < ky.suffix;
++                }
++                return std.mem.order(u8, x.name, y.name) == .lt;
++            }
++        }.lt);
++    }
+     var header: std.Io.Writer.Allocating = .init(a);
+     try header.writer.writeAll("{");
+     var at: usize = 0;
+diff --git a/zig/src/tensorfold.zig b/zig/src/tensorfold.zig
+index 4e3c4791..b4517e94 100644
+--- a/zig/src/tensorfold.zig
++++ b/zig/src/tensorfold.zig
+@@ -74,6 +74,7 @@ pub const qwen4_fsr = struct {
+     pub const arena = @import("core/fsr/arena.zig");
+     pub const plan = @import("core/fsr/plan.zig");
+     pub const io_macos = @import("core/fsr/io_macos.zig");
++    pub const io_linux = @import("core/fsr/io_linux.zig");
+ };
+ pub const flashnext_fsr_contract = @import("families/flashnext/fsr_contract_source.zig");
+ pub const flashnext_scale_index_fixture = @import("families/flashnext/scale_index_fixture.zig");
+-- 
+2.56.1
+
