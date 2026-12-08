@@ -13,7 +13,11 @@ Offline voice and text chat for Android running **Qwen4-35B-A3B (NVFP4)** on dev
 
 ## Quick Install (Prebuilt APK)
 
-Download `tensorfold-android-v0.1.0-preview-arm64-v8a-debug.apk` from the [Releases](https://github.com/makssiful/tensorfold-android/releases) page (includes the cross-compiled `arm64-v8a/libtfqwen4_jni.so`, pinned `qwen4.manifest.json`, and licence notices).
+Download the prebuilt `arm64-v8a` APK directly from the `prebuilt` branch (includes `lib/arm64-v8a/libtfqwen4_jni.so`, pinned `qwen4.manifest.json`, and licence notices):
+
+- **APK:** [`tensorfold-android-v0.1.0-preview-arm64-v8a-debug.apk`](https://github.com/makssiful/tensorfold-android/raw/prebuilt/tensorfold-android-v0.1.0-preview-arm64-v8a-debug.apk)
+- **Checksums:** [`SHA256SUMS.txt`](https://github.com/makssiful/tensorfold-android/raw/prebuilt/SHA256SUMS.txt)
+- **Release notes:** [v0.1.0-preview](https://github.com/makssiful/tensorfold-android/releases/tag/v0.1.0-preview)
 
 ## Build from Source
 
