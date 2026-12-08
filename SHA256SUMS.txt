@@ -1,0 +1,2 @@
+ba62e0a3a8badb8b9494283d5ff218a938003c61f08dd2d0ed57bc496cb0ab14  tensorfold-android-v0.1.0-preview-arm64-v8a-debug.apk
+e4a0d8b70f51a77b3facc7e8445ed29e15285edfbdf3fc3570065a5a19dd9361  libtfqwen4_jni-arm64-v8a.so
